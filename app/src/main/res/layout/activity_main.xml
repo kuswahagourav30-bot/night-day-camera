@@ -15,14 +15,31 @@
         android:layout_height="match_parent"
         android:visibility="gone" />
 
+    <View
+        android:id="@+id/focusRing"
+        android:layout_width="80dp"
+        android:layout_height="80dp"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/exposureText"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Brightness +0.0"
+        android:textColor="#FFEB3B"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
     <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top"
-        android:layout_marginTop="36dp"
-        android:background="#66000000"
+        android:layout_marginStart="16dp"
+        android:layout_marginTop="40dp"
+        android:layout_marginEnd="16dp"
         android:orientation="horizontal"
-        android:padding="8dp">
+        android:padding="4dp">
 
         <TextView
             android:id="@+id/flashBtn"
@@ -33,7 +50,7 @@
             android:padding="12dp"
             android:text="Flash: Off"
             android:textColor="#FFFFFF"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
 
         <TextView
             android:id="@+id/timerBtn"
@@ -44,7 +61,7 @@
             android:padding="12dp"
             android:text="Timer: Off"
             android:textColor="#FFFFFF"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
 
         <TextView
             android:id="@+id/gridBtn"
@@ -55,16 +72,18 @@
             android:padding="12dp"
             android:text="Grid: Off"
             android:textColor="#FFFFFF"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <LinearLayout
+        android:id="@+id/modeBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="104dp"
-        android:background="#66000000"
-        android:orientation="horizontal">
+        android:layout_marginTop="110dp"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp">
 
         <TextView
             android:id="@+id/dayBtn"
@@ -73,7 +92,7 @@
             android:padding="12dp"
             android:text="DAY"
             android:textColor="#FFFFFF"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
 
         <TextView
             android:id="@+id/nightBtn"
@@ -82,7 +101,7 @@
             android:padding="12dp"
             android:text="NIGHT"
             android:textColor="#FFFFFF"
-            android:textSize="14sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <TextView
@@ -95,13 +114,68 @@
         android:textSize="96sp"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/zoomText"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="176dp"
+        android:text="1.0x"
+        android:textColor="#FFEB3B"
+        android:textSize="14sp" />
+
+    <LinearLayout
+        android:id="@+id/zoomBar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="128dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/zoom1x"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingStart="18dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="8dp"
+            android:text="1x"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/zoom2x"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingStart="18dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="8dp"
+            android:text="2x"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/zoom5x"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingStart="18dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="8dp"
+            android:text="5x"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+    </LinearLayout>
+
     <ImageView
         android:id="@+id/thumbnail"
         android:layout_width="56dp"
         android:layout_height="56dp"
         android:layout_gravity="bottom|start"
         android:layout_marginStart="32dp"
-        android:layout_marginBottom="52dp"
+        android:layout_marginBottom="50dp"
         android:clickable="true"
         android:focusable="true"
         android:scaleType="centerCrop" />
@@ -122,11 +196,13 @@
         android:layout_gravity="bottom|end"
         android:layout_marginEnd="32dp"
         android:layout_marginBottom="58dp"
-        android:background="#66000000"
         android:clickable="true"
         android:focusable="true"
-        android:padding="14dp"
+        android:paddingStart="20dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="12dp"
         android:text="Flip"
         android:textColor="#FFFFFF"
-        android:textSize="16sp" />
+        android:textSize="15sp" />
 </FrameLayout>
