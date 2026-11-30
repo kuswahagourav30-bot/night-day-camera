@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var zoom5: TextView
     private lateinit var focusRing: View
     private lateinit var exposureText: TextView
+    private lateinit var flashOverlay: View
 
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
@@ -107,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         zoom5 = findViewById(R.id.zoom5x)
         focusRing = findViewById(R.id.focusRing)
         exposureText = findViewById(R.id.exposureText)
+        flashOverlay = findViewById(R.id.flashOverlay)
         val shutter = findViewById<View>(R.id.shutterButton)
         val flipBtn = findViewById<View>(R.id.flipBtn)
 
@@ -178,7 +180,7 @@ class MainActivity : AppCompatActivity() {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
             val capture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .setFlashMode(flashMode)
                 .build()
             imageCapture = capture
@@ -273,6 +275,7 @@ class MainActivity : AppCompatActivity() {
     private fun takePhoto() {
         val capture = imageCapture ?: return
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+        playCaptureEffect()
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -287,7 +290,6 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                    Toast.makeText(this@MainActivity, "Photo saved", Toast.LENGTH_SHORT).show()
                     result.savedUri?.let { showThumbnail(it) }
                 }
 
@@ -296,6 +298,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
+    }
+
+    private fun playCaptureEffect() {
+        flashOverlay.visibility = View.VISIBLE
+        flashOverlay.alpha = 0.85f
+        flashOverlay.animate().alpha(0f).setDuration(220).withEndAction {
+            flashOverlay.visibility = View.GONE
+        }.start()
     }
 
     private fun showThumbnail(uri: Uri) {
