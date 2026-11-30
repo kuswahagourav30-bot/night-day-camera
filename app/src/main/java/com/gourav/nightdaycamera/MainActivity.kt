@@ -6,9 +6,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.MediaActionSound
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
 import android.view.GestureDetector
@@ -41,6 +46,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nightBtn: TextView
     private lateinit var countdownText: TextView
     private lateinit var thumbnail: ImageView
+    private lateinit var zoomText: TextView
+    private lateinit var zoom1: TextView
+    private lateinit var zoom2: TextView
+    private lateinit var zoom5: TextView
+    private lateinit var focusRing: View
+    private lateinit var exposureText: TextView
 
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
@@ -51,10 +62,30 @@ class MainActivity : AppCompatActivity() {
     private var countDown: CountDownTimer? = null
     private var countdownRunning = false
 
+    private val shutterSound = MediaActionSound()
+    private var tone: ToneGenerator? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var focusActive = false
+    private var exposureIndexF = 0f
+    private val glass: Int = Color.argb(110, 0, 0, 0)
+
+    private val hideFocus = Runnable {
+        focusRing.visibility = View.GONE
+        exposureText.visibility = View.GONE
+        focusActive = false
+    }
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera()
             else Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+        }
+
+    private fun roundBg(color: Int, radius: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(color)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,6 +101,12 @@ class MainActivity : AppCompatActivity() {
         nightBtn = findViewById(R.id.nightBtn)
         countdownText = findViewById(R.id.countdownText)
         thumbnail = findViewById(R.id.thumbnail)
+        zoomText = findViewById(R.id.zoomText)
+        zoom1 = findViewById(R.id.zoom1x)
+        zoom2 = findViewById(R.id.zoom2x)
+        zoom5 = findViewById(R.id.zoom5x)
+        focusRing = findViewById(R.id.focusRing)
+        exposureText = findViewById(R.id.exposureText)
         val shutter = findViewById<View>(R.id.shutterButton)
         val flipBtn = findViewById<View>(R.id.flipBtn)
 
@@ -78,12 +115,24 @@ class MainActivity : AppCompatActivity() {
             setColor(Color.WHITE)
             setStroke(10, Color.DKGRAY)
         }
-        thumbnail.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 16f
-            setColor(Color.DKGRAY)
-        }
+        thumbnail.background = roundBg(Color.DKGRAY, 16f)
         thumbnail.clipToOutline = true
+        findViewById<View>(R.id.topBar).background = roundBg(glass, 60f)
+        findViewById<View>(R.id.modeBar).background = roundBg(glass, 60f)
+        findViewById<View>(R.id.zoomBar).background = roundBg(glass, 60f)
+        flipBtn.background = roundBg(glass, 60f)
+        focusRing.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setStroke(4, Color.YELLOW)
+            setColor(Color.TRANSPARENT)
+        }
+
+        shutterSound.load(MediaActionSound.SHUTTER_CLICK)
+        try {
+            tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+        } catch (e: Exception) {
+            tone = null
+        }
 
         shutter.setOnClickListener { onShutterPressed() }
         flipBtn.setOnClickListener {
@@ -97,6 +146,9 @@ class MainActivity : AppCompatActivity() {
         dayBtn.setOnClickListener { selectMode(true) }
         nightBtn.setOnClickListener { selectMode(false) }
         thumbnail.setOnClickListener { openGallery() }
+        zoom1.setOnClickListener { setZoom(1f) }
+        zoom2.setOnClickListener { setZoom(2f) }
+        zoom5.setOnClickListener { setZoom(5f) }
 
         setupTouch()
         selectMode(true)
@@ -112,6 +164,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         countDown?.cancel()
+        handler.removeCallbacks(hideFocus)
+        tone?.release()
+        shutterSound.release()
         super.onDestroy()
     }
 
@@ -127,14 +182,29 @@ class MainActivity : AppCompatActivity() {
                 .setFlashMode(flashMode)
                 .build()
             imageCapture = capture
+            exposureIndexF = 0f
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             try {
                 provider.unbindAll()
                 camera = provider.bindToLifecycle(this, selector, preview, capture)
+                camera?.cameraInfo?.zoomState?.observe(this) { state ->
+                    val r = state.zoomRatio
+                    zoomText.text = "%.1fx".format(r)
+                    zoom1.setTextColor(if (r < 1.5f) Color.YELLOW else Color.WHITE)
+                    zoom2.setTextColor(if (r >= 1.5f && r < 3.5f) Color.YELLOW else Color.WHITE)
+                    zoom5.setTextColor(if (r >= 3.5f) Color.YELLOW else Color.WHITE)
+                }
             } catch (e: Exception) {
                 Toast.makeText(this, "Could not start camera: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun setZoom(ratio: Float) {
+        val cam = camera ?: return
+        val state = cam.cameraInfo.zoomState.value ?: return
+        val r = ratio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        cam.cameraControl.setZoomRatio(r)
     }
 
     private fun cycleFlash() {
@@ -154,7 +224,8 @@ class MainActivity : AppCompatActivity() {
     private fun cycleTimer() {
         timerSeconds = when (timerSeconds) {
             0 -> 3
-            3 -> 10
+            3 -> 5
+            5 -> 10
             else -> 0
         }
         timerBtn.text = if (timerSeconds == 0) "Timer: Off" else "Timer: ${timerSeconds}s"
@@ -188,6 +259,7 @@ class MainActivity : AppCompatActivity() {
         countDown = object : CountDownTimer(timerSeconds * 1000L, 1000L) {
             override fun onTick(msLeft: Long) {
                 countdownText.text = ((msLeft + 999) / 1000).toString()
+                tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
             }
 
             override fun onFinish() {
@@ -200,6 +272,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun takePhoto() {
         val capture = imageCapture ?: return
+        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -252,6 +325,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun focusAt(x: Float, y: Float) {
+        val cam = camera ?: return
+        val point = previewView.meteringPointFactory.createPoint(x, y)
+        cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+
+        val density = resources.displayMetrics.density
+        val size = 80f * density
+        focusRing.x = x - size / 2f
+        focusRing.y = y - size / 2f
+        focusRing.visibility = View.VISIBLE
+
+        val idx = exposureIndexF.toInt()
+        val step = cam.cameraInfo.exposureState.exposureCompensationStep.toFloat()
+        exposureText.text = "Brightness %+.1f".format(idx * step)
+        exposureText.x = (x + size / 2f + 8f).coerceAtMost(previewView.width - 200f * density)
+        exposureText.y = y - 10f * density
+        exposureText.visibility = View.VISIBLE
+
+        focusActive = true
+        handler.removeCallbacks(hideFocus)
+        handler.postDelayed(hideFocus, 4000)
+    }
+
+    private fun adjustExposure(dy: Float) {
+        val cam = camera ?: return
+        val state = cam.cameraInfo.exposureState
+        if (!state.isExposureCompensationSupported) return
+        val range = state.exposureCompensationRange
+        exposureIndexF = (exposureIndexF + dy / 25f)
+            .coerceIn(range.lower.toFloat(), range.upper.toFloat())
+        val idx = exposureIndexF.toInt()
+        cam.cameraControl.setExposureCompensationIndex(idx)
+        exposureText.text = "Brightness %+.1f".format(idx * state.exposureCompensationStep.toFloat())
+        handler.removeCallbacks(hideFocus)
+        handler.postDelayed(hideFocus, 4000)
+    }
+
     private fun setupTouch() {
         val scaleDetector = ScaleGestureDetector(this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -264,20 +374,25 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
             })
-        val tapDetector = GestureDetector(this,
+        val gestureDetector = GestureDetector(this,
             object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
-                    val cam = camera ?: return true
-                    val point = previewView.meteringPointFactory.createPoint(e.x, e.y)
-                    cam.cameraControl.startFocusAndMetering(
-                        FocusMeteringAction.Builder(point).build()
-                    )
+                    focusAt(e.x, e.y)
+                    return true
+                }
+
+                override fun onScroll(
+                    e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float
+                ): Boolean {
+                    if (focusActive && !scaleDetector.isInProgress) adjustExposure(distanceY)
                     return true
                 }
             })
         previewView.setOnTouchListener { v, event ->
             scaleDetector.onTouchEvent(event)
-            tapDetector.onTouchEvent(event)
+            if (!scaleDetector.isInProgress) gestureDetector.onTouchEvent(event)
             if (event.action == MotionEvent.ACTION_UP) v.performClick()
             true
         }
