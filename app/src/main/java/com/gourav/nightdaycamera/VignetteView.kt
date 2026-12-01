@@ -1,3 +1,4 @@
+
 package com.gourav.nightdaycamera
 
 import android.content.Context
@@ -6,17 +7,33 @@ import android.util.AttributeSet
 import android.view.View
 
 class VignetteView @JvmOverloads constructor(
-    context: Context, attrs: AttributeSet? = null
-) : View(context, attrs) {
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
 
-    var amount = 0f
+    var amount: Float = 0f
         set(value) {
-            field = value
-            invalidate()
+            val newValue = value.coerceIn(0f, 1f)
+
+            if (field != newValue) {
+                field = newValue
+                invalidate()
+            }
         }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        GradeEngine.drawVignette(canvas, width.toFloat(), height.toFloat(), amount)
+
+        if (amount <= 0f || width <= 0 || height <= 0) {
+            return
+        }
+
+        GradeEngine.drawVignette(
+            canvas,
+            width.toFloat(),
+            height.toFloat(),
+            amount
+        )
     }
 }
