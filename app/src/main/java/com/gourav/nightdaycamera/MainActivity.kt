@@ -25,12 +25,15 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -80,9 +83,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekContrast: SeekBar
     private lateinit var seekColors: SeekBar
     private lateinit var autoBtn: TextView
+    private lateinit var burstBtn: TextView
+    private lateinit var photoModeBtn: TextView
+    private lateinit var movingModeBtn: TextView
+    private lateinit var progressText: TextView
     private var autoOn = false
     private var lastAnalysis = 0L
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    private var burstCount = 0
+    private var moving = false
+    private var busy = false
 
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
@@ -121,6 +132,8 @@ class MainActivity : AppCompatActivity() {
             cornerRadius = radius
             setColor(color)
         }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -209,6 +222,7 @@ class MainActivity : AppCompatActivity() {
         zoom2.setOnClickListener { setZoom(2f) }
         zoom5.setOnClickListener { setZoom(5f) }
 
+        buildExtraUi()
         setupGrading()
         setupTouch()
         selectMode(true)
@@ -230,6 +244,98 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.shutdown()
         analysisExecutor.shutdown()
         super.onDestroy()
+    }
+
+    // ---------- Extra UI: Burst, Photo/Moving ----------
+
+    private fun addBelowPanel(v: View) {
+        val root = previewView.parent as ViewGroup
+        root.addView(v, root.indexOfChild(gradePanel))
+    }
+
+    private fun modeText(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setOnClickListener { onClick() }
+        }
+
+    private fun buildExtraUi() {
+        burstBtn = TextView(this).apply {
+            text = "Burst: Off"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = roundBg(glass, 60f)
+            setOnClickListener { cycleBurst() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                topMargin = dp(222)
+                marginEnd = dp(16)
+            }
+        }
+        addBelowPanel(burstBtn)
+
+        photoModeBtn = modeText("Photo") { setCaptureMoving(false) }
+        movingModeBtn = modeText("Moving") { setCaptureMoving(true) }
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundBg(glass, 60f)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(212)
+            }
+        }
+        strip.addView(photoModeBtn)
+        strip.addView(movingModeBtn)
+        addBelowPanel(strip)
+
+        progressText = TextView(this).apply {
+            setTextColor(Color.YELLOW)
+            textSize = 14f
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = roundBg(glass, 60f)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = dp(160)
+            }
+        }
+        addBelowPanel(progressText)
+
+        setCaptureMoving(false)
+    }
+
+    private fun setCaptureMoving(on: Boolean) {
+        moving = on
+        photoModeBtn.setTextColor(if (on) Color.WHITE else Color.YELLOW)
+        movingModeBtn.setTextColor(if (on) Color.YELLOW else Color.WHITE)
+        burstBtn.alpha = if (on) 0.4f else 1f
+        if (on) {
+            Toast.makeText(this, "Moving mode: hold steady for a moment after pressing", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun cycleBurst() {
+        if (moving) {
+            Toast.makeText(this, "Burst is off in Moving mode", Toast.LENGTH_SHORT).show()
+            return
+        }
+        burstCount = when (burstCount) {
+            0 -> 10
+            10 -> 20
+            else -> 0
+        }
+        burstBtn.text = if (burstCount == 0) "Burst: Off" else "Burst: $burstCount"
+        burstBtn.setTextColor(if (burstCount == 0) Color.WHITE else Color.YELLOW)
     }
 
     // ---------- Color grading ----------
@@ -577,17 +683,29 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    // ---------- Capture: single, burst, moving ----------
+
+    private fun newPhotoValues(tag: String): ContentValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_$tag")
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NightDayCamera")
+    }
+
     private fun takePhoto() {
+        if (busy) return
+        when {
+            moving -> takeMoving()
+            burstCount > 0 -> takeBurst(burstCount)
+            else -> takeSingle()
+        }
+    }
+
+    private fun takeSingle() {
         val capture = imageCapture ?: return
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NightDayCamera")
-        }
         val options = ImageCapture.OutputFileOptions.Builder(
-            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("P")
         ).build()
 
         capture.takePicture(
@@ -607,6 +725,185 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
+    }
+
+    private fun takeBurst(total: Int) {
+        val capture = imageCapture ?: return
+        busy = true
+        capture.flashMode = ImageCapture.FLASH_MODE_OFF
+        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+        playCaptureEffect()
+        progressText.text = "Burst 0/$total"
+        progressText.visibility = View.VISIBLE
+
+        var done = 0
+        var failed = 0
+        fun checkFinished() {
+            if (done + failed < total) return
+            busy = false
+            capture.flashMode = flashMode
+            progressText.text = "Burst done: $done photos"
+            lastPhotoUri?.let { showThumbnail(it) }
+            handler.postDelayed({ progressText.visibility = View.GONE }, 1500)
+        }
+
+        for (i in 0 until total) {
+            val options = ImageCapture.OutputFileOptions.Builder(
+                contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("B$i")
+            ).build()
+            capture.takePicture(
+                options,
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                        done++
+                        progressText.text = "Burst $done/$total"
+                        result.savedUri?.let { uri ->
+                            lastPhotoUri = uri
+                            if (!GradeEngine.isNeutral(grade)) {
+                                gradeSavedPhoto(uri, GradeEngine.filter(grade))
+                            }
+                        }
+                        checkFinished()
+                    }
+
+                    override fun onError(e: ImageCaptureException) {
+                        failed++
+                        checkFinished()
+                    }
+                }
+            )
+        }
+    }
+
+    private fun takeMoving() {
+        val capture = imageCapture ?: return
+        busy = true
+        capture.flashMode = ImageCapture.FLASH_MODE_OFF
+        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+        playCaptureEffect()
+        progressText.text = "Hold steady..."
+        progressText.visibility = View.VISIBLE
+
+        val total = 5
+        val lock = Any()
+        var returned = 0
+        var bestBytes: ByteArray? = null
+        var bestScore = -1.0
+        var bestRotation = 0
+
+        fun finishMoving() {
+            val bytes = bestBytes
+            val rot = bestRotation
+            runOnUiThread {
+                capture.flashMode = flashMode
+                busy = false
+                progressText.text = if (bytes == null) "Capture failed" else "Saved the sharpest photo"
+                handler.postDelayed({ progressText.visibility = View.GONE }, 1500)
+            }
+            if (bytes != null) saveJpegBytes(bytes, rot)
+        }
+
+        fun onFrameDone() {
+            val finished = synchronized(lock) {
+                returned++
+                returned >= total
+            }
+            if (finished) finishMoving()
+        }
+
+        for (i in 0 until total) {
+            capture.takePicture(ioExecutor, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    try {
+                        val buf = image.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        val rot = image.imageInfo.rotationDegrees
+                        val score = sharpness(bytes)
+                        synchronized(lock) {
+                            if (score > bestScore) {
+                                bestScore = score
+                                bestBytes = bytes
+                                bestRotation = rot
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        // skip this frame
+                    } finally {
+                        image.close()
+                        onFrameDone()
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    onFrameDone()
+                }
+            })
+        }
+    }
+
+    private fun sharpness(bytes: ByteArray): Double {
+        val opts = BitmapFactory.Options()
+        opts.inSampleSize = 8
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return 0.0
+        val w = bmp.width
+        val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        bmp.recycle()
+        val g = IntArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            g[i] = (((c shr 16) and 0xFF) * 3 + ((c shr 8) and 0xFF) * 6 + (c and 0xFF)) / 10
+        }
+        var sum = 0.0
+        var sumSq = 0.0
+        var n = 0
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val i = y * w + x
+                val lap = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]
+                sum += lap
+                sumSq += lap.toDouble() * lap
+                n++
+            }
+        }
+        if (n == 0) return 0.0
+        val mean = sum / n
+        return sumSq / n - mean * mean
+    }
+
+    private fun saveJpegBytes(bytes: ByteArray, rotation: Int) {
+        try {
+            val uri = contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("M")
+            ) ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            try {
+                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    val orientation = when (rotation) {
+                        90 -> ExifInterface.ORIENTATION_ROTATE_90
+                        180 -> ExifInterface.ORIENTATION_ROTATE_180
+                        270 -> ExifInterface.ORIENTATION_ROTATE_270
+                        else -> ExifInterface.ORIENTATION_NORMAL
+                    }
+                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+                    exif.saveAttributes()
+                }
+            } catch (e: Exception) {
+                // orientation fix is best effort
+            }
+            runOnUiThread { showThumbnail(uri) }
+            if (!GradeEngine.isNeutral(grade)) {
+                gradeSavedPhoto(uri, GradeEngine.filter(grade))
+            }
+        } catch (t: Throwable) {
+            runOnUiThread {
+                Toast.makeText(this, "Could not save the photo", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun playCaptureEffect() {
