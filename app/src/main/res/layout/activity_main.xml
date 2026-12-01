@@ -110,6 +110,15 @@
             android:text="NIGHT"
             android:textColor="#FFFFFF"
             android:textSize="13sp" />
+        <TextView
+            android:id="@+id/autoBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:text="AUTO"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <TextView
