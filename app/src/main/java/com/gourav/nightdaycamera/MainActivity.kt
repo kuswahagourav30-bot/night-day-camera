@@ -5,11 +5,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
@@ -32,8 +32,10 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -87,8 +89,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var photoModeBtn: TextView
     private lateinit var movingModeBtn: TextView
     private lateinit var progressText: TextView
+    private lateinit var strengthBar: SeekBar
+    private lateinit var vignetteView: VignetteView
+    private lateinit var compareBtn: TextView
+
     private var autoOn = false
     private var lastAnalysis = 0L
+    private var autoCandidate = ""
+    private var autoVotes = 0
+    private var autoApplied = ""
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var burstCount = 0
@@ -112,6 +121,9 @@ class MainActivity : AppCompatActivity() {
     private val glass: Int = Color.argb(110, 0, 0, 0)
 
     private val grade = GradeState()
+    private val base = GradeState()
+    private val presetViews = ArrayList<TextView>()
+    private val gradePrefs by lazy { getSharedPreferences("grade", Context.MODE_PRIVATE) }
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val hideFocus = Runnable {
@@ -119,6 +131,8 @@ class MainActivity : AppCompatActivity() {
         exposureText.visibility = View.GONE
         focusActive = false
     }
+
+    private val hideLabel = Runnable { progressText.visibility = View.GONE }
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -134,6 +148,8 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun snapshot(): GradeState = GradeState().also { it.copyFrom(grade) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -189,13 +205,8 @@ class MainActivity : AppCompatActivity() {
             setStroke(4, Color.YELLOW)
             setColor(Color.TRANSPARENT)
         }
-        val chip = Color.argb(45, 255, 255, 255)
-        for (id in intArrayOf(
-            R.id.presetAuto, R.id.presetFilm, R.id.presetVintage,
-            R.id.presetTeal, R.id.presetMine, R.id.savePresetBtn
-        )) {
-            findViewById<View>(id).background = roundBg(chip, 40f)
-        }
+        findViewById<View>(R.id.savePresetBtn).background =
+            roundBg(Color.argb(45, 255, 255, 255), 40f)
         findViewById<View>(R.id.doneBtn).background = roundBg(Color.parseColor("#FFD60A"), 40f)
 
         shutterSound.load(MediaActionSound.SHUTTER_CLICK)
@@ -223,6 +234,7 @@ class MainActivity : AppCompatActivity() {
         zoom5.setOnClickListener { setZoom(5f) }
 
         buildExtraUi()
+        buildGradeExtras()
         setupGrading()
         setupTouch()
         selectMode(true)
@@ -239,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         countDown?.cancel()
         handler.removeCallbacks(hideFocus)
+        handler.removeCallbacks(hideLabel)
         tone?.release()
         shutterSound.release()
         ioExecutor.shutdown()
@@ -246,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // ---------- Extra UI: Burst, Photo/Moving ----------
+    // ---------- Extra UI ----------
 
     private fun addBelowPanel(v: View) {
         val root = previewView.parent as ViewGroup
@@ -262,23 +275,51 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
-    private fun buildExtraUi() {
-        burstBtn = TextView(this).apply {
-            text = "Burst: Off"
+    private fun sideChip(label: String, topDp: Int): TextView =
+        TextView(this).apply {
+            text = label
             setTextColor(Color.WHITE)
             textSize = 13f
             setPadding(dp(16), dp(10), dp(16), dp(10))
             background = roundBg(glass, 60f)
-            setOnClickListener { cycleBurst() }
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.END
-                topMargin = dp(222)
+                topMargin = dp(topDp)
                 marginEnd = dp(16)
             }
         }
+
+    private fun buildExtraUi() {
+        val root = previewView.parent as ViewGroup
+        vignetteView = VignetteView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(vignetteView, root.indexOfChild(previewView) + 1)
+
+        burstBtn = sideChip("Burst: Off", 222)
+        burstBtn.setOnClickListener { cycleBurst() }
         addBelowPanel(burstBtn)
+
+        compareBtn = sideChip("Hold: Original", 274)
+        compareBtn.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    applyGradePreview(true)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    applyGradePreview(false)
+                    if (e.actionMasked == MotionEvent.ACTION_UP) v.performClick()
+                    true
+                }
+                else -> true
+            }
+        }
+        addBelowPanel(compareBtn)
 
         photoModeBtn = modeText("Photo") { setCaptureMoving(false) }
         movingModeBtn = modeText("Moving") { setCaptureMoving(true) }
@@ -314,6 +355,82 @@ class MainActivity : AppCompatActivity() {
         setCaptureMoving(false)
     }
 
+    private fun buildGradeExtras() {
+        val content = (gradePanel as ScrollView).getChildAt(0) as LinearLayout
+        for (id in intArrayOf(
+            R.id.presetAuto, R.id.presetFilm, R.id.presetVintage,
+            R.id.presetTeal, R.id.presetMine
+        )) {
+            findViewById<View>(id).visibility = View.GONE
+        }
+
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (name in GradeEngine.presetNames) {
+            val chipView = TextView(this).apply {
+                text = name
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                background = roundBg(Color.argb(45, 255, 255, 255), 40f)
+                setOnClickListener { onPresetChosen(name) }
+            }
+            presetViews.add(chipView)
+            row.addView(
+                chipView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(dp(3), 0, dp(3), 0) }
+            )
+        }
+        scroll.addView(row)
+        content.addView(
+            scroll, 2,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        )
+
+        val strengthRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val label = TextView(this).apply {
+            text = "Strength"
+            setTextColor(Color.parseColor("#DDDDDD"))
+            textSize = 12f
+        }
+        strengthRow.addView(
+            label,
+            LinearLayout.LayoutParams(dp(84), ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        strengthBar = SeekBar(this).apply {
+            max = 100
+            progress = 100
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#FFD60A"))
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+        }
+        strengthBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    grade.copyFrom(base.scaled(progress / 100f))
+                    syncUi()
+                    onGradeChanged()
+                }
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+        strengthRow.addView(strengthBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        content.addView(
+            strengthRow, 3,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        )
+    }
+
     private fun setCaptureMoving(on: Boolean) {
         moving = on
         photoModeBtn.setTextColor(if (on) Color.WHITE else Color.YELLOW)
@@ -338,6 +455,13 @@ class MainActivity : AppCompatActivity() {
         burstBtn.setTextColor(if (burstCount == 0) Color.WHITE else Color.YELLOW)
     }
 
+    private fun flashLabel(text: String) {
+        progressText.text = text
+        progressText.visibility = View.VISIBLE
+        handler.removeCallbacks(hideLabel)
+        handler.postDelayed(hideLabel, 1500)
+    }
+
     // ---------- Color grading ----------
 
     private fun setupGrading() {
@@ -346,40 +470,29 @@ class MainActivity : AppCompatActivity() {
                 if (gradePanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
         findViewById<View>(R.id.doneBtn).setOnClickListener { gradePanel.visibility = View.GONE }
-        findViewById<View>(R.id.resetBtn).setOnClickListener { applyPreset(GradeState()) }
-        findViewById<View>(R.id.presetAuto).setOnClickListener { applyPreset(GradeEngine.preset("Auto")) }
-        findViewById<View>(R.id.presetFilm).setOnClickListener { applyPreset(GradeEngine.preset("Film")) }
-        findViewById<View>(R.id.presetVintage).setOnClickListener { applyPreset(GradeEngine.preset("Vintage")) }
-        findViewById<View>(R.id.presetTeal).setOnClickListener { applyPreset(GradeEngine.preset("Teal")) }
-
-        val prefs = getSharedPreferences("grade", Context.MODE_PRIVATE)
-        findViewById<View>(R.id.presetMine).setOnClickListener {
-            val saved = prefs.getString("mine", null)?.let { GradeState.parse(it) }
-            if (saved == null) {
-                Toast.makeText(this, "No saved preset yet", Toast.LENGTH_SHORT).show()
-            } else {
-                applyPreset(saved)
-            }
+        findViewById<View>(R.id.resetBtn).setOnClickListener {
+            applyPreset(GradeState())
+            highlightPreset("")
         }
         findViewById<View>(R.id.savePresetBtn).setOnClickListener {
-            prefs.edit().putString("mine", grade.serialize()).apply()
+            gradePrefs.edit().putString("mine", grade.serialize()).apply()
             Toast.makeText(this, "Preset saved", Toast.LENGTH_SHORT).show()
         }
 
         wheelSh.onChange = {
             grade.shX = wheelSh.valueX
             grade.shY = wheelSh.valueY
-            onGradeChanged()
+            onManualChange()
         }
         wheelMi.onChange = {
             grade.miX = wheelMi.valueX
             grade.miY = wheelMi.valueY
-            onGradeChanged()
+            onManualChange()
         }
         wheelHi.onChange = {
             grade.hiX = wheelHi.valueX
             grade.hiY = wheelHi.valueY
-            onGradeChanged()
+            onManualChange()
         }
         onSeek(amtSh) { grade.shAmt = it / 100f }
         onSeek(amtMi) { grade.miAmt = it / 100f }
@@ -394,7 +507,7 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
                     block(progress)
-                    onGradeChanged()
+                    onManualChange()
                 }
             }
 
@@ -403,9 +516,38 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun onPresetChosen(name: String) {
+        if (name == "Mine") {
+            val saved = gradePrefs.getString("mine", null)?.let { GradeState.parse(it) }
+            if (saved == null) {
+                Toast.makeText(this, "No saved preset yet", Toast.LENGTH_SHORT).show()
+                return
+            }
+            applyPreset(saved)
+        } else {
+            applyPreset(GradeEngine.preset(name))
+        }
+        highlightPreset(name)
+    }
+
+    private fun highlightPreset(name: String) {
+        for (v in presetViews) {
+            v.setTextColor(if (v.text.toString() == name) Color.YELLOW else Color.WHITE)
+        }
+    }
+
     private fun applyPreset(p: GradeState) {
+        base.copyFrom(p)
         grade.copyFrom(p)
+        strengthBar.progress = 100
         syncUi()
+        onGradeChanged()
+    }
+
+    private fun onManualChange() {
+        base.copyFrom(grade)
+        strengthBar.progress = 100
+        highlightPreset("")
         onGradeChanged()
     }
 
@@ -438,9 +580,10 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun applyGradePreview() {
+    private fun applyGradePreview(showOriginal: Boolean = false) {
+        vignetteView.amount = if (showOriginal) 0f else grade.vignette
         val tv = findTextureView(previewView) ?: return
-        if (GradeEngine.isNeutral(grade)) {
+        if (showOriginal || GradeEngine.isNeutral(grade)) {
             tv.setLayerType(View.LAYER_TYPE_NONE, null)
         } else {
             val paint = Paint()
@@ -466,12 +609,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun gradeSavedPhoto(uri: Uri, filter: ColorMatrixColorFilter) {
+    private fun gradeSavedPhoto(uri: Uri, snap: GradeState) {
         ioExecutor.execute {
             try {
                 val rotation = readRotation(uri)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, bounds)
+                }
+                var sample = 1
+                while ((bounds.outWidth / sample) * (bounds.outHeight / sample) > 20_000_000) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                 val bmp = contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it)
+                    BitmapFactory.decodeStream(it, null, opts)
                 } ?: return@execute
                 val sideways = rotation % 180 != 0
                 val w = if (sideways) bmp.height else bmp.width
@@ -485,9 +637,11 @@ class MainActivity : AppCompatActivity() {
                     270 -> mat.postTranslate(0f, bmp.width.toFloat())
                 }
                 val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-                paint.colorFilter = filter
-                Canvas(out).drawBitmap(bmp, mat, paint)
+                paint.colorFilter = GradeEngine.filter(snap)
+                val canvas = Canvas(out)
+                canvas.drawBitmap(bmp, mat, paint)
                 bmp.recycle()
+                GradeEngine.drawVignette(canvas, w.toFloat(), h.toFloat(), snap.vignette)
                 contentResolver.openOutputStream(uri, "wt")?.use {
                     out.compress(Bitmap.CompressFormat.JPEG, 95, it)
                 }
@@ -542,6 +696,9 @@ class MainActivity : AppCompatActivity() {
     private fun toggleAuto() {
         autoOn = !autoOn
         autoBtn.setTextColor(if (autoOn) Color.YELLOW else Color.WHITE)
+        autoCandidate = ""
+        autoVotes = 0
+        autoApplied = ""
         if (autoOn) {
             flashMode = ImageCapture.FLASH_MODE_AUTO
             imageCapture?.flashMode = flashMode
@@ -551,7 +708,30 @@ class MainActivity : AppCompatActivity() {
             camera?.cameraControl?.setExposureCompensationIndex(0)
             exposureIndexF = 0f
             applyPreset(GradeState())
+            highlightPreset("")
         }
+    }
+
+    private fun planeMean(p: ImageProxy.PlaneProxy, w: Int, h: Int): Float {
+        val b = p.buffer
+        val rs = p.rowStride
+        val ps = p.pixelStride
+        var s = 0L
+        var n = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val idx = y * rs + x * ps
+                if (idx < b.limit()) {
+                    s += b.get(idx).toInt() and 0xFF
+                    n++
+                }
+                x += 8
+            }
+            y += 8
+        }
+        return if (n == 0) 128f else s.toFloat() / n
     }
 
     private fun analyzeFrame(image: ImageProxy) {
@@ -581,13 +761,19 @@ class MainActivity : AppCompatActivity() {
             val mean = sum.toFloat() / n
             val variance = sumSq.toFloat() / n - mean * mean
             val std = Math.sqrt(variance.coerceAtLeast(0f).toDouble()).toFloat()
-            runOnUiThread { applyAuto(mean, std) }
+            var u = 128f
+            var v = 128f
+            if (image.planes.size >= 3) {
+                u = planeMean(image.planes[1], image.width / 2, image.height / 2)
+                v = planeMean(image.planes[2], image.width / 2, image.height / 2)
+            }
+            runOnUiThread { applyAuto(mean, std, u, v) }
         } finally {
             image.close()
         }
     }
 
-    private fun applyAuto(mean: Float, std: Float) {
+    private fun applyAuto(mean: Float, std: Float, u: Float, v: Float) {
         if (!autoOn) return
         val cam = camera ?: return
         val state = cam.cameraInfo.exposureState
@@ -605,11 +791,18 @@ class MainActivity : AppCompatActivity() {
                 exposureIndexF = next.toFloat()
             }
         }
-        val g = GradeState()
-        g.contrast = if (std < 45f) 0.25f else if (std < 60f) 0.12f else 0f
-        g.colors = 0.12f
-        if (Math.abs(g.contrast - grade.contrast) > 0.01f || Math.abs(g.colors - grade.colors) > 0.01f) {
-            applyPreset(g)
+        val name = GradeEngine.smartPick(mean, std, u, v)
+        if (name == autoCandidate) {
+            autoVotes++
+        } else {
+            autoCandidate = name
+            autoVotes = 1
+        }
+        if (autoVotes >= 2 && name != autoApplied) {
+            autoApplied = name
+            applyPreset(GradeEngine.preset(name).scaled(0.7f))
+            highlightPreset(name)
+            if (!busy) flashLabel("Auto look: $name")
         }
     }
 
@@ -702,6 +895,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun takeSingle() {
         val capture = imageCapture ?: return
+        val snap = snapshot()
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
         val options = ImageCapture.OutputFileOptions.Builder(
@@ -715,9 +909,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
                     val uri = result.savedUri ?: return
                     showThumbnail(uri)
-                    if (!GradeEngine.isNeutral(grade)) {
-                        gradeSavedPhoto(uri, GradeEngine.filter(grade))
-                    }
+                    if (!GradeEngine.isNeutral(snap)) gradeSavedPhoto(uri, snap)
                 }
 
                 override fun onError(e: ImageCaptureException) {
@@ -729,10 +921,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun takeBurst(total: Int) {
         val capture = imageCapture ?: return
+        val snap = snapshot()
         busy = true
         capture.flashMode = ImageCapture.FLASH_MODE_OFF
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
+        handler.removeCallbacks(hideLabel)
         progressText.text = "Burst 0/$total"
         progressText.visibility = View.VISIBLE
 
@@ -744,7 +938,7 @@ class MainActivity : AppCompatActivity() {
             capture.flashMode = flashMode
             progressText.text = "Burst done: $done photos"
             lastPhotoUri?.let { showThumbnail(it) }
-            handler.postDelayed({ progressText.visibility = View.GONE }, 1500)
+            handler.postDelayed(hideLabel, 1500)
         }
 
         for (i in 0 until total) {
@@ -760,9 +954,7 @@ class MainActivity : AppCompatActivity() {
                         progressText.text = "Burst $done/$total"
                         result.savedUri?.let { uri ->
                             lastPhotoUri = uri
-                            if (!GradeEngine.isNeutral(grade)) {
-                                gradeSavedPhoto(uri, GradeEngine.filter(grade))
-                            }
+                            if (!GradeEngine.isNeutral(snap)) gradeSavedPhoto(uri, snap)
                         }
                         checkFinished()
                     }
@@ -778,10 +970,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun takeMoving() {
         val capture = imageCapture ?: return
+        val snap = snapshot()
         busy = true
         capture.flashMode = ImageCapture.FLASH_MODE_OFF
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
+        handler.removeCallbacks(hideLabel)
         progressText.text = "Hold steady..."
         progressText.visibility = View.VISIBLE
 
@@ -799,9 +993,9 @@ class MainActivity : AppCompatActivity() {
                 capture.flashMode = flashMode
                 busy = false
                 progressText.text = if (bytes == null) "Capture failed" else "Saved the sharpest photo"
-                handler.postDelayed({ progressText.visibility = View.GONE }, 1500)
+                handler.postDelayed(hideLabel, 1500)
             }
-            if (bytes != null) saveJpegBytes(bytes, rot)
+            if (bytes != null) saveJpegBytes(bytes, rot, snap)
         }
 
         fun onFrameDone() {
@@ -874,7 +1068,7 @@ class MainActivity : AppCompatActivity() {
         return sumSq / n - mean * mean
     }
 
-    private fun saveJpegBytes(bytes: ByteArray, rotation: Int) {
+    private fun saveJpegBytes(bytes: ByteArray, rotation: Int, snap: GradeState) {
         try {
             val uri = contentResolver.insert(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("M")
@@ -896,9 +1090,7 @@ class MainActivity : AppCompatActivity() {
                 // orientation fix is best effort
             }
             runOnUiThread { showThumbnail(uri) }
-            if (!GradeEngine.isNeutral(grade)) {
-                gradeSavedPhoto(uri, GradeEngine.filter(grade))
-            }
+            if (!GradeEngine.isNeutral(snap)) gradeSavedPhoto(uri, snap)
         } catch (t: Throwable) {
             runOnUiThread {
                 Toast.makeText(this, "Could not save the photo", Toast.LENGTH_SHORT).show()
