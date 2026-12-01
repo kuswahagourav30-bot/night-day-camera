@@ -39,8 +39,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -77,6 +79,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekBright: SeekBar
     private lateinit var seekContrast: SeekBar
     private lateinit var seekColors: SeekBar
+    private lateinit var autoBtn: TextView
+    private var autoOn = false
+    private var lastAnalysis = 0L
+    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
@@ -148,6 +154,7 @@ class MainActivity : AppCompatActivity() {
         seekBright = findViewById(R.id.seekBright)
         seekContrast = findViewById(R.id.seekContrast)
         seekColors = findViewById(R.id.seekColors)
+        autoBtn = findViewById(R.id.autoBtn)
         val shutter = findViewById<View>(R.id.shutterButton)
         val flipBtn = findViewById<View>(R.id.flipBtn)
 
@@ -197,6 +204,7 @@ class MainActivity : AppCompatActivity() {
         dayBtn.setOnClickListener { selectMode(true) }
         nightBtn.setOnClickListener { selectMode(false) }
         thumbnail.setOnClickListener { openGallery() }
+        autoBtn.setOnClickListener { toggleAuto() }
         zoom1.setOnClickListener { setZoom(1f) }
         zoom2.setOnClickListener { setZoom(2f) }
         zoom5.setOnClickListener { setZoom(5f) }
@@ -220,6 +228,7 @@ class MainActivity : AppCompatActivity() {
         tone?.release()
         shutterSound.release()
         ioExecutor.shutdown()
+        analysisExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -404,7 +413,11 @@ class MainActivity : AppCompatActivity() {
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             try {
                 provider.unbindAll()
-                camera = provider.bindToLifecycle(this, selector, preview, capture)
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { image -> analyzeFrame(image) }
+                camera = provider.bindToLifecycle(this, selector, preview, capture, analysis)
                 camera?.cameraInfo?.zoomState?.observe(this) { state ->
                     val r = state.zoomRatio
                     zoomText.text = "%.1fx".format(r)
@@ -418,6 +431,80 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Could not start camera: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun toggleAuto() {
+        autoOn = !autoOn
+        autoBtn.setTextColor(if (autoOn) Color.YELLOW else Color.WHITE)
+        if (autoOn) {
+            flashMode = ImageCapture.FLASH_MODE_AUTO
+            imageCapture?.flashMode = flashMode
+            flashBtn.text = "Flash: Auto"
+            Toast.makeText(this, "Auto is on", Toast.LENGTH_SHORT).show()
+        } else {
+            camera?.cameraControl?.setExposureCompensationIndex(0)
+            exposureIndexF = 0f
+            applyPreset(GradeState())
+        }
+    }
+
+    private fun analyzeFrame(image: ImageProxy) {
+        try {
+            val now = System.currentTimeMillis()
+            if (!autoOn || now - lastAnalysis < 700) return
+            lastAnalysis = now
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            var sum = 0L
+            var sumSq = 0L
+            var n = 0
+            var y = 0
+            while (y < image.height) {
+                var x = 0
+                while (x < image.width) {
+                    val v = buf.get(y * rowStride + x).toInt() and 0xFF
+                    sum += v
+                    sumSq += v * v
+                    n++
+                    x += 16
+                }
+                y += 16
+            }
+            if (n == 0) return
+            val mean = sum.toFloat() / n
+            val variance = sumSq.toFloat() / n - mean * mean
+            val std = Math.sqrt(variance.coerceAtLeast(0f).toDouble()).toFloat()
+            runOnUiThread { applyAuto(mean, std) }
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun applyAuto(mean: Float, std: Float) {
+        if (!autoOn) return
+        val cam = camera ?: return
+        val state = cam.cameraInfo.exposureState
+        if (state.isExposureCompensationSupported) {
+            val cur = state.exposureCompensationIndex
+            val range = state.exposureCompensationRange
+            val target = 118f
+            val next = when {
+                mean < target - 14f -> cur + 1
+                mean > target + 14f -> cur - 1
+                else -> cur
+            }.coerceIn(range.lower, range.upper)
+            if (next != cur) {
+                cam.cameraControl.setExposureCompensationIndex(next)
+                exposureIndexF = next.toFloat()
+            }
+        }
+        val g = GradeState()
+        g.contrast = if (std < 45f) 0.25f else if (std < 60f) 0.12f else 0f
+        g.colors = 0.12f
+        if (Math.abs(g.contrast - grade.contrast) > 0.01f || Math.abs(g.colors - grade.colors) > 0.01f) {
+            applyPreset(g)
+        }
     }
 
     private fun setZoom(ratio: Float) {
