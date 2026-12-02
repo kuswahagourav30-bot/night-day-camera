@@ -104,6 +104,22 @@ class MainActivity : AppCompatActivity() {
     private var moving = false
     private var busy = false
 
+    private var burstActive = false
+    private var burstHolding = false
+    private var burstRequireHold = true
+    private var burstMax = 0
+    private var burstIssued = 0
+    private var burstInFlight = 0
+    private var burstDone = 0
+    private var burstFailed = 0
+    private val burstUris = ArrayList<Uri>()
+    private var burstSnap = GradeState()
+    private var holdFired = false
+    private val holdRunnable = Runnable {
+        holdFired = true
+        startBurst(burstCount, true)
+    }
+
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
@@ -217,6 +233,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         shutter.setOnClickListener { onShutterPressed() }
+        shutter.setOnTouchListener { _, e ->
+            if (burstCount > 0 && !moving && timerSeconds == 0 && !countdownRunning) {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        holdFired = false
+                        handler.postDelayed(holdRunnable, 250)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(holdRunnable)
+                        if (holdFired) {
+                            stopHoldBurst()
+                        } else if (e.actionMasked == MotionEvent.ACTION_UP && !busy) {
+                            takeSingle()
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
         flipBtn.setOnClickListener {
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
                 CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
@@ -252,6 +289,7 @@ class MainActivity : AppCompatActivity() {
         countDown?.cancel()
         handler.removeCallbacks(hideFocus)
         handler.removeCallbacks(hideLabel)
+        handler.removeCallbacks(holdRunnable)
         tone?.release()
         shutterSound.release()
         ioExecutor.shutdown()
@@ -321,8 +359,14 @@ class MainActivity : AppCompatActivity() {
         }
         addBelowPanel(compareBtn)
 
-        photoModeBtn = modeText("Photo") { setCaptureMoving(false) }
-        movingModeBtn = modeText("Moving") { setCaptureMoving(true) }
+        photoModeBtn = modeText("Photo") {
+            setCaptureMoving(false)
+            startCamera()
+        }
+        movingModeBtn = modeText("Moving") {
+            setCaptureMoving(true)
+            startCamera()
+        }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg(glass, 60f)
@@ -436,9 +480,6 @@ class MainActivity : AppCompatActivity() {
         photoModeBtn.setTextColor(if (on) Color.WHITE else Color.YELLOW)
         movingModeBtn.setTextColor(if (on) Color.YELLOW else Color.WHITE)
         burstBtn.alpha = if (on) 0.4f else 1f
-        if (on) {
-            Toast.makeText(this, "Moving mode: hold steady for a moment after pressing", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun cycleBurst() {
@@ -448,11 +489,16 @@ class MainActivity : AppCompatActivity() {
         }
         burstCount = when (burstCount) {
             0 -> 10
-            10 -> 20
+            10 -> 15
+            15 -> 20
             else -> 0
         }
         burstBtn.text = if (burstCount == 0) "Burst: Off" else "Burst: $burstCount"
         burstBtn.setTextColor(if (burstCount == 0) Color.WHITE else Color.YELLOW)
+        if (burstCount == 10 || burstCount == 0) startCamera()
+        if (burstCount > 0 && timerSeconds == 0) {
+            Toast.makeText(this, "Hold the shutter to shoot", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun flashLabel(text: String) {
@@ -664,10 +710,13 @@ class MainActivity : AppCompatActivity() {
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
-            val capture = ImageCapture.Builder()
+            val captureBuilder = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .setFlashMode(flashMode)
-                .build()
+            if (burstCount > 0 || moving) {
+                captureBuilder.setTargetResolution(Size(3000, 4000))
+            }
+            val capture = captureBuilder.build()
             imageCapture = capture
             exposureIndexF = 0f
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
@@ -888,7 +937,7 @@ class MainActivity : AppCompatActivity() {
         if (busy) return
         when {
             moving -> takeMoving()
-            burstCount > 0 -> takeBurst(burstCount)
+            burstCount > 0 -> startBurst(burstCount, false)
             else -> takeSingle()
         }
     }
@@ -919,52 +968,92 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun takeBurst(total: Int) {
+    private fun startBurst(max: Int, requireHold: Boolean) {
         val capture = imageCapture ?: return
-        val snap = snapshot()
+        if (busy || max <= 0) return
         busy = true
+        burstActive = true
+        burstHolding = true
+        burstRequireHold = requireHold
+        burstMax = max
+        burstIssued = 0
+        burstInFlight = 0
+        burstDone = 0
+        burstFailed = 0
+        burstUris.clear()
+        burstSnap = snapshot()
         capture.flashMode = ImageCapture.FLASH_MODE_OFF
-        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
         handler.removeCallbacks(hideLabel)
-        progressText.text = "Burst 0/$total"
+        progressText.text = "Burst 0/$max"
         progressText.visibility = View.VISIBLE
+        pumpBurst()
+    }
 
-        var done = 0
-        var failed = 0
-        fun checkFinished() {
-            if (done + failed < total) return
-            busy = false
-            capture.flashMode = flashMode
-            progressText.text = "Burst done: $done photos"
-            lastPhotoUri?.let { showThumbnail(it) }
-            handler.postDelayed(hideLabel, 1500)
-        }
-
-        for (i in 0 until total) {
-            val options = ImageCapture.OutputFileOptions.Builder(
-                contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("B$i")
-            ).build()
-            capture.takePicture(
-                options,
-                ContextCompat.getMainExecutor(this),
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                        done++
-                        progressText.text = "Burst $done/$total"
-                        result.savedUri?.let { uri ->
-                            lastPhotoUri = uri
-                            if (!GradeEngine.isNeutral(snap)) gradeSavedPhoto(uri, snap)
+    private fun pumpBurst() {
+        val capture = imageCapture
+        if (capture != null) {
+            while (burstActive && (burstHolding || !burstRequireHold) &&
+                burstIssued < burstMax && burstInFlight < 3
+            ) {
+                burstIssued++
+                burstInFlight++
+                shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+                val options = ImageCapture.OutputFileOptions.Builder(
+                    contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    newPhotoValues("B$burstIssued")
+                ).build()
+                capture.takePicture(
+                    options,
+                    ContextCompat.getMainExecutor(this),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                            burstInFlight--
+                            burstDone++
+                            result.savedUri?.let { burstUris.add(it) }
+                            progressText.text = "Burst $burstDone/$burstMax"
+                            pumpBurst()
                         }
-                        checkFinished()
-                    }
 
-                    override fun onError(e: ImageCaptureException) {
-                        failed++
-                        checkFinished()
+                        override fun onError(e: ImageCaptureException) {
+                            burstInFlight--
+                            burstFailed++
+                            pumpBurst()
+                        }
                     }
-                }
-            )
+                )
+            }
+        }
+        checkBurstEnd()
+    }
+
+    private fun checkBurstEnd() {
+        if (!burstActive || burstInFlight > 0) return
+        val canIssueMore = (burstHolding || !burstRequireHold) && burstIssued < burstMax
+        if (canIssueMore) return
+        finishBurst()
+    }
+
+    private fun stopHoldBurst() {
+        burstHolding = false
+        checkBurstEnd()
+    }
+
+    private fun finishBurst() {
+        burstActive = false
+        burstHolding = false
+        busy = false
+        imageCapture?.flashMode = flashMode
+        val uris = ArrayList(burstUris)
+        val needsGrading = !GradeEngine.isNeutral(burstSnap)
+        progressText.text =
+            if (needsGrading) "Burst done: $burstDone photos (grading...)"
+            else "Burst done: $burstDone photos"
+        handler.removeCallbacks(hideLabel)
+        handler.postDelayed(hideLabel, 1800)
+        uris.lastOrNull()?.let { showThumbnail(it) }
+        if (needsGrading) {
+            for (u in uris) gradeSavedPhoto(u, burstSnap)
         }
     }
 
@@ -976,7 +1065,7 @@ class MainActivity : AppCompatActivity() {
         shutterSound.play(MediaActionSound.SHUTTER_CLICK)
         playCaptureEffect()
         handler.removeCallbacks(hideLabel)
-        progressText.text = "Hold steady..."
+        progressText.text = "Capturing..."
         progressText.visibility = View.VISIBLE
 
         val total = 5
@@ -993,6 +1082,7 @@ class MainActivity : AppCompatActivity() {
                 capture.flashMode = flashMode
                 busy = false
                 progressText.text = if (bytes == null) "Capture failed" else "Saved the sharpest photo"
+                handler.removeCallbacks(hideLabel)
                 handler.postDelayed(hideLabel, 1500)
             }
             if (bytes != null) saveJpegBytes(bytes, rot, snap)
