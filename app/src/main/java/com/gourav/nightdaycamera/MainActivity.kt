@@ -10,8 +10,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.ExifInterface
@@ -52,6 +55,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -104,20 +108,21 @@ class MainActivity : AppCompatActivity() {
     private var moving = false
     private var busy = false
 
-    private var burstActive = false
-    private var burstHolding = false
-    private var burstRequireHold = true
-    private var burstMax = 0
-    private var burstIssued = 0
-    private var burstInFlight = 0
-    private var burstDone = 0
-    private var burstFailed = 0
-    private val burstUris = ArrayList<Uri>()
-    private var burstSnap = GradeState()
+    @Volatile private var fastActive = false
+    @Volatile private var fastHolding = false
+    @Volatile private var fastRequireHold = true
+    @Volatile private var fastMax = 0
+    @Volatile private var fastIssued = 0
+    @Volatile private var fastLast = 0L
+    private var fastList = ArrayList<Uri>()
+    private var fastSnap = GradeState()
     private var holdFired = false
     private val holdRunnable = Runnable {
         holdFired = true
         startBurst(burstCount, true)
+    }
+    private val burstWatchdog = Runnable {
+        if (fastActive) finishFast()
     }
 
     private var imageCapture: ImageCapture? = null
@@ -290,6 +295,7 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(hideFocus)
         handler.removeCallbacks(hideLabel)
         handler.removeCallbacks(holdRunnable)
+        handler.removeCallbacks(burstWatchdog)
         tone?.release()
         shutterSound.release()
         ioExecutor.shutdown()
@@ -359,14 +365,8 @@ class MainActivity : AppCompatActivity() {
         }
         addBelowPanel(compareBtn)
 
-        photoModeBtn = modeText("Photo") {
-            setCaptureMoving(false)
-            startCamera()
-        }
-        movingModeBtn = modeText("Moving") {
-            setCaptureMoving(true)
-            startCamera()
-        }
+        photoModeBtn = modeText("Photo") { setCaptureMoving(false) }
+        movingModeBtn = modeText("Moving") { setCaptureMoving(true) }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg(glass, 60f)
@@ -495,7 +495,6 @@ class MainActivity : AppCompatActivity() {
         }
         burstBtn.text = if (burstCount == 0) "Burst: Off" else "Burst: $burstCount"
         burstBtn.setTextColor(if (burstCount == 0) Color.WHITE else Color.YELLOW)
-        if (burstCount == 10 || burstCount == 0) startCamera()
         if (burstCount > 0 && timerSeconds == 0) {
             Toast.makeText(this, "Hold the shutter to shoot", Toast.LENGTH_SHORT).show()
         }
@@ -710,23 +709,22 @@ class MainActivity : AppCompatActivity() {
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
-            val captureBuilder = ImageCapture.Builder()
+            val capture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .setFlashMode(flashMode)
-            if (burstCount > 0 || moving) {
-                captureBuilder.setTargetResolution(Size(3000, 4000))
-            }
-            val capture = captureBuilder.build()
-            imageCapture = capture
+                .build()
             exposureIndexF = 0f
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             try {
+                imageCapture = null
                 provider.unbindAll()
                 val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(1080, 1440))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysis.setAnalyzer(analysisExecutor) { image -> analyzeFrame(image) }
                 camera = provider.bindToLifecycle(this, selector, preview, capture, analysis)
+                imageCapture = capture
                 camera?.cameraInfo?.zoomState?.observe(this) { state ->
                     val r = state.zoomRatio
                     zoomText.text = "%.1fx".format(r)
@@ -785,6 +783,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun analyzeFrame(image: ImageProxy) {
         try {
+            if (fastActive) {
+                handleBurstFrame(image)
+                return
+            }
             val now = System.currentTimeMillis()
             if (!autoOn || now - lastAnalysis < 700) return
             lastAnalysis = now
@@ -925,7 +927,7 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    // ---------- Capture: single, burst, moving ----------
+    // ---------- Capture: single, fast burst, moving ----------
 
     private fun newPhotoValues(tag: String): ContentValues = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_$tag")
@@ -968,94 +970,154 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    // Fast burst: frames are taken from the live camera stream
+
     private fun startBurst(max: Int, requireHold: Boolean) {
-        val capture = imageCapture ?: return
-        if (busy || max <= 0) return
+        if (busy || max <= 0 || imageCapture == null) return
         busy = true
-        burstActive = true
-        burstHolding = true
-        burstRequireHold = requireHold
-        burstMax = max
-        burstIssued = 0
-        burstInFlight = 0
-        burstDone = 0
-        burstFailed = 0
-        burstUris.clear()
-        burstSnap = snapshot()
-        capture.flashMode = ImageCapture.FLASH_MODE_OFF
+        fastList = ArrayList()
+        fastSnap = snapshot()
+        fastMax = max
+        fastIssued = 0
+        fastLast = 0L
+        fastRequireHold = requireHold
+        fastHolding = true
         playCaptureEffect()
         handler.removeCallbacks(hideLabel)
         progressText.text = "Burst 0/$max"
         progressText.visibility = View.VISIBLE
-        pumpBurst()
+        handler.removeCallbacks(burstWatchdog)
+        handler.postDelayed(burstWatchdog, 8000)
+        fastActive = true
     }
 
-    private fun pumpBurst() {
-        val capture = imageCapture
-        if (capture != null) {
-            while (burstActive && (burstHolding || !burstRequireHold) &&
-                burstIssued < burstMax && burstInFlight < 3
-            ) {
-                burstIssued++
-                burstInFlight++
-                shutterSound.play(MediaActionSound.SHUTTER_CLICK)
-                val options = ImageCapture.OutputFileOptions.Builder(
-                    contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    newPhotoValues("B$burstIssued")
-                ).build()
-                capture.takePicture(
-                    options,
-                    ContextCompat.getMainExecutor(this),
-                    object : ImageCapture.OnImageSavedCallback {
-                        override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                            burstInFlight--
-                            burstDone++
-                            result.savedUri?.let { burstUris.add(it) }
-                            progressText.text = "Burst $burstDone/$burstMax"
-                            pumpBurst()
-                        }
-
-                        override fun onError(e: ImageCaptureException) {
-                            burstInFlight--
-                            burstFailed++
-                            pumpBurst()
-                        }
-                    }
-                )
+    private fun handleBurstFrame(image: ImageProxy) {
+        val now = System.currentTimeMillis()
+        if (now - fastLast < 100) return
+        if (fastIssued >= fastMax) return
+        if (fastRequireHold && !fastHolding) return
+        fastLast = now
+        val n = fastIssued + 1
+        fastIssued = n
+        val rotation = image.imageInfo.rotationDegrees
+        val bytes = try {
+            yuvToJpeg(image, 92)
+        } catch (t: Throwable) {
+            return
+        }
+        val target = fastList
+        ioExecutor.execute {
+            val uri = try {
+                writeJpeg(bytes, rotation, "F$n")
+            } catch (t: Throwable) {
+                null
+            }
+            if (uri != null) {
+                synchronized(target) { target.add(uri) }
             }
         }
-        checkBurstEnd()
+        runOnUiThread {
+            if (n % 3 == 1) shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+            if (fastActive) progressText.text = "Burst $n/$fastMax"
+            checkFastEnd()
+        }
     }
 
-    private fun checkBurstEnd() {
-        if (!burstActive || burstInFlight > 0) return
-        val canIssueMore = (burstHolding || !burstRequireHold) && burstIssued < burstMax
-        if (canIssueMore) return
-        finishBurst()
+    private fun checkFastEnd() {
+        if (!fastActive) return
+        val ended = fastIssued >= fastMax || (fastRequireHold && !fastHolding)
+        if (ended) finishFast()
     }
 
     private fun stopHoldBurst() {
-        burstHolding = false
-        checkBurstEnd()
+        fastHolding = false
+        checkFastEnd()
     }
 
-    private fun finishBurst() {
-        burstActive = false
-        burstHolding = false
+    private fun finishFast() {
+        fastActive = false
+        fastHolding = false
         busy = false
-        imageCapture?.flashMode = flashMode
-        val uris = ArrayList(burstUris)
-        val needsGrading = !GradeEngine.isNeutral(burstSnap)
-        progressText.text =
-            if (needsGrading) "Burst done: $burstDone photos (grading...)"
-            else "Burst done: $burstDone photos"
-        handler.removeCallbacks(hideLabel)
-        handler.postDelayed(hideLabel, 1800)
-        uris.lastOrNull()?.let { showThumbnail(it) }
-        if (needsGrading) {
-            for (u in uris) gradeSavedPhoto(u, burstSnap)
+        handler.removeCallbacks(burstWatchdog)
+        val target = fastList
+        val snap = fastSnap
+        val needsGrading = !GradeEngine.isNeutral(snap)
+        ioExecutor.execute {
+            val uris = synchronized(target) { ArrayList(target) }
+            runOnUiThread {
+                progressText.text =
+                    if (needsGrading) "Burst done: ${uris.size} photos (grading...)"
+                    else "Burst done: ${uris.size} photos"
+                handler.removeCallbacks(hideLabel)
+                handler.postDelayed(hideLabel, 1800)
+                uris.lastOrNull()?.let { showThumbnail(it) }
+            }
+            if (needsGrading) {
+                for (u in uris) gradeSavedPhoto(u, snap)
+            }
         }
     }
+
+    private fun yuvToJpeg(image: ImageProxy, quality: Int): ByteArray {
+        val w = image.width
+        val h = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val nv21 = ByteArray(w * h * 3 / 2)
+
+        val yBuf = yPlane.buffer
+        val yRow = yPlane.rowStride
+        var pos = 0
+        for (row in 0 until h) {
+            yBuf.position(row * yRow)
+            yBuf.get(nv21, pos, w)
+            pos += w
+        }
+
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val uvRow = uPlane.rowStride
+        val uvPix = uPlane.pixelStride
+        var o = w * h
+        for (row in 0 until h / 2) {
+            for (col in 0 until w / 2) {
+                val idx = row * uvRow + col * uvPix
+                nv21[o++] = vBuf.get(idx)
+                nv21[o++] = uBuf.get(idx)
+            }
+        }
+
+        val yuv = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+        val out = ByteArrayOutputStream()
+        yuv.compressToJpeg(Rect(0, 0, w, h), quality, out)
+        return out.toByteArray()
+    }
+
+    private fun writeJpeg(bytes: ByteArray, rotation: Int, tag: String): Uri? {
+        val uri = contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues(tag)
+        ) ?: return null
+        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        try {
+            contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                val orientation = when (rotation) {
+                    90 -> ExifInterface.ORIENTATION_ROTATE_90
+                    180 -> ExifInterface.ORIENTATION_ROTATE_180
+                    270 -> ExifInterface.ORIENTATION_ROTATE_270
+                    else -> ExifInterface.ORIENTATION_NORMAL
+                }
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+                exif.saveAttributes()
+            }
+        } catch (e: Exception) {
+            // orientation fix is best effort
+        }
+        return uri
+    }
+
+    // Moving mode: 5 quick photos, keep the sharpest
 
     private fun takeMoving() {
         val capture = imageCapture ?: return
@@ -1160,25 +1222,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveJpegBytes(bytes: ByteArray, rotation: Int, snap: GradeState) {
         try {
-            val uri = contentResolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, newPhotoValues("M")
-            ) ?: return
-            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-            try {
-                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                    val exif = ExifInterface(pfd.fileDescriptor)
-                    val orientation = when (rotation) {
-                        90 -> ExifInterface.ORIENTATION_ROTATE_90
-                        180 -> ExifInterface.ORIENTATION_ROTATE_180
-                        270 -> ExifInterface.ORIENTATION_ROTATE_270
-                        else -> ExifInterface.ORIENTATION_NORMAL
-                    }
-                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
-                    exif.saveAttributes()
-                }
-            } catch (e: Exception) {
-                // orientation fix is best effort
-            }
+            val uri = writeJpeg(bytes, rotation, "M") ?: return
             runOnUiThread { showThumbnail(uri) }
             if (!GradeEngine.isNeutral(snap)) gradeSavedPhoto(uri, snap)
         } catch (t: Throwable) {
