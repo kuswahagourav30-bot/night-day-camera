@@ -91,13 +91,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var autoBtn: TextView
     private lateinit var burstBtn: TextView
     private lateinit var photoModeBtn: TextView
+    private lateinit var portraitModeBtn: TextView
     private lateinit var movingModeBtn: TextView
+    private lateinit var blurBtn: TextView
     private lateinit var progressText: TextView
     private lateinit var strengthBar: SeekBar
     private lateinit var vignetteView: VignetteView
     private lateinit var compareBtn: TextView
     private lateinit var lockBtn: TextView
-    private lateinit var quickScroll: HorizontalScrollView
 
     private var autoOn = false
     private var lastAnalysis = 0L
@@ -108,11 +109,12 @@ class MainActivity : AppCompatActivity() {
 
     private var burstCount = 0
     private var moving = false
+    private var portrait = false
+    private var blurLevel = 2
     private var busy = false
 
     private var filterLocked = false
     private var currentPreset = ""
-    private val quickViews = ArrayList<TextView>()
     @Volatile private var sceneMean = 128f
     private var torchOn = false
     private var screenLightOn = false
@@ -248,7 +250,7 @@ class MainActivity : AppCompatActivity() {
 
         shutter.setOnClickListener { onShutterPressed() }
         shutter.setOnTouchListener { _, e ->
-            if (burstCount > 0 && !moving && timerSeconds == 0 && !countdownRunning) {
+            if (burstCount > 0 && !moving && !portrait && timerSeconds == 0 && !countdownRunning) {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         holdFired = false
@@ -288,7 +290,6 @@ class MainActivity : AppCompatActivity() {
         buildGradeExtras()
         setupGrading()
         restoreLock()
-        if (!filterLocked) highlightPreset("Original")
         setupTouch()
         selectMode(true)
 
@@ -327,7 +328,7 @@ class MainActivity : AppCompatActivity() {
             text = label
             setTextColor(Color.WHITE)
             textSize = 13f
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             setOnClickListener { onClick() }
         }
 
@@ -345,16 +346,6 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(topDp)
                 marginEnd = dp(16)
             }
-        }
-
-    private fun quickChip(name: String): TextView =
-        TextView(this).apply {
-            text = name
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = roundBg(glass, 60f)
-            setOnClickListener { onQuickChosen(name) }
         }
 
     private fun buildExtraUi() {
@@ -391,8 +382,13 @@ class MainActivity : AppCompatActivity() {
         lockBtn.setOnClickListener { toggleLock() }
         addBelowPanel(lockBtn)
 
-        photoModeBtn = modeText("Photo") { setCaptureMoving(false) }
-        movingModeBtn = modeText("Moving") { setCaptureMoving(true) }
+        blurBtn = sideChip("Blur: Medium", 378)
+        blurBtn.setOnClickListener { cycleBlur() }
+        addBelowPanel(blurBtn)
+
+        photoModeBtn = modeText("Photo") { setCaptureMode(0) }
+        portraitModeBtn = modeText("Portrait") { setCaptureMode(1) }
+        movingModeBtn = modeText("Moving") { setCaptureMode(2) }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundBg(glass, 60f)
@@ -404,33 +400,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         strip.addView(photoModeBtn)
+        strip.addView(portraitModeBtn)
         strip.addView(movingModeBtn)
         addBelowPanel(strip)
-
-        quickScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM
-                bottomMargin = dp(262)
-                marginStart = dp(12)
-                marginEnd = dp(12)
-            }
-        }
-        val quickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (name in listOf("Original") + GradeEngine.presetNames) {
-            val chipView = quickChip(name)
-            quickViews.add(chipView)
-            quickRow.addView(
-                chipView,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(dp(3), 0, dp(3), 0) }
-            )
-        }
-        quickScroll.addView(quickRow)
-        addBelowPanel(quickScroll)
 
         progressText = TextView(this).apply {
             setTextColor(Color.YELLOW)
@@ -447,7 +419,7 @@ class MainActivity : AppCompatActivity() {
         }
         addBelowPanel(progressText)
 
-        setCaptureMoving(false)
+        setCaptureMode(0)
     }
 
     private fun buildGradeExtras() {
@@ -526,16 +498,35 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun setCaptureMoving(on: Boolean) {
-        moving = on
-        photoModeBtn.setTextColor(if (on) Color.WHITE else Color.YELLOW)
-        movingModeBtn.setTextColor(if (on) Color.YELLOW else Color.WHITE)
-        burstBtn.alpha = if (on) 0.4f else 1f
+    private fun setCaptureMode(mode: Int) {
+        moving = mode == 2
+        portrait = mode == 1
+        photoModeBtn.setTextColor(if (mode == 0) Color.YELLOW else Color.WHITE)
+        portraitModeBtn.setTextColor(if (mode == 1) Color.YELLOW else Color.WHITE)
+        movingModeBtn.setTextColor(if (mode == 2) Color.YELLOW else Color.WHITE)
+        burstBtn.alpha = if (mode == 0) 1f else 0.4f
+        blurBtn.visibility = if (mode == 1) View.VISIBLE else View.GONE
+        if (mode == 1) {
+            Toast.makeText(this, "Portrait: processing takes a few seconds", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun cycleBlur() {
+        blurLevel = when (blurLevel) {
+            1 -> 2
+            2 -> 3
+            else -> 1
+        }
+        blurBtn.text = when (blurLevel) {
+            1 -> "Blur: Low"
+            2 -> "Blur: Medium"
+            else -> "Blur: High"
+        }
     }
 
     private fun cycleBurst() {
-        if (moving) {
-            Toast.makeText(this, "Burst is off in Moving mode", Toast.LENGTH_SHORT).show()
+        if (moving || portrait) {
+            Toast.makeText(this, "Burst works in Photo mode only", Toast.LENGTH_SHORT).show()
             return
         }
         burstCount = when (burstCount) {
@@ -578,7 +569,6 @@ class MainActivity : AppCompatActivity() {
         lockBtn.text = if (filterLocked) "Lock: On" else "Lock: Off"
         lockBtn.setTextColor(if (filterLocked) Color.YELLOW else Color.WHITE)
         gradeBtn.alpha = if (filterLocked) 0.5f else 1f
-        quickScroll.alpha = if (filterLocked) 0.5f else 1f
     }
 
     private fun restoreLock() {
@@ -612,7 +602,7 @@ class MainActivity : AppCompatActivity() {
                 lockedToast()
             } else {
                 applyPreset(GradeState())
-                highlightPreset("Original")
+                highlightPreset("")
             }
         }
         findViewById<View>(R.id.savePresetBtn).setOnClickListener {
@@ -657,19 +647,6 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun onQuickChosen(name: String) {
-        if (name == "Original") {
-            if (filterLocked) {
-                lockedToast()
-                return
-            }
-            applyPreset(GradeState())
-            highlightPreset("Original")
-        } else {
-            onPresetChosen(name)
-        }
-    }
-
     private fun onPresetChosen(name: String) {
         if (filterLocked) {
             lockedToast()
@@ -691,9 +668,6 @@ class MainActivity : AppCompatActivity() {
     private fun highlightPreset(name: String) {
         currentPreset = name
         for (v in presetViews) {
-            v.setTextColor(if (v.text.toString() == name) Color.YELLOW else Color.WHITE)
-        }
-        for (v in quickViews) {
             v.setTextColor(if (v.text.toString() == name) Color.YELLOW else Color.WHITE)
         }
     }
@@ -874,7 +848,7 @@ class MainActivity : AppCompatActivity() {
             exposureIndexF = 0f
             if (!filterLocked) {
                 applyPreset(GradeState())
-                highlightPreset("Original")
+                highlightPreset("")
             }
         }
     }
@@ -1088,7 +1062,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- Capture: single, fast burst, moving ----------
+    // ---------- Capture: single, portrait, fast burst, moving ----------
 
     private fun newPhotoValues(tag: String): ContentValues = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_$tag")
@@ -1100,6 +1074,7 @@ class MainActivity : AppCompatActivity() {
         if (busy) return
         when {
             moving -> takeMoving()
+            portrait -> takePortrait()
             burstCount > 0 -> startBurst(burstCount, false)
             else -> takeSingle()
         }
@@ -1129,6 +1104,78 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
+    }
+
+    private fun takePortrait() {
+        val capture = imageCapture ?: return
+        val snap = snapshot()
+        val level = blurLevel
+        busy = true
+        shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+        playCaptureEffect()
+        handler.removeCallbacks(hideLabel)
+        progressText.text = "Portrait: capturing..."
+        progressText.visibility = View.VISIBLE
+
+        capture.takePicture(ioExecutor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                var bytes: ByteArray? = null
+                var rot = 0
+                try {
+                    val buf = image.planes[0].buffer
+                    val b = ByteArray(buf.remaining())
+                    buf.get(b)
+                    bytes = b
+                    rot = image.imageInfo.rotationDegrees
+                } catch (t: Throwable) {
+                    // handled below
+                } finally {
+                    image.close()
+                }
+                val data = bytes
+                if (data == null) {
+                    runOnUiThread {
+                        busy = false
+                        flashLabel("Capture failed")
+                    }
+                    return
+                }
+                runOnUiThread { progressText.text = "Portrait: processing..." }
+                val result = try {
+                    PortraitEngine.process(data, rot, snap, level)
+                } catch (t: Throwable) {
+                    null
+                }
+                if (result == null) {
+                    saveJpegBytes(data, rot, snap)
+                    runOnUiThread {
+                        busy = false
+                        flashLabel("Portrait failed, saved a normal photo")
+                    }
+                } else {
+                    val uri = try {
+                        writeJpeg(result.bytes, 0, "Q")
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    runOnUiThread {
+                        busy = false
+                        uri?.let { showThumbnail(it) }
+                        flashLabel(
+                            if (result.person) "Portrait saved"
+                            else "No person found: centre focus used"
+                        )
+                    }
+                }
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                runOnUiThread {
+                    busy = false
+                    flashLabel("Capture failed")
+                }
+            }
+        })
     }
 
     // Fast burst: frames are taken from the live camera stream
