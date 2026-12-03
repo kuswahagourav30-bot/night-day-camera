@@ -78,7 +78,10 @@ object GradeEngine {
 
     val presetNames = listOf(
         "Auto", "Travel", "Golden", "Cinema", "Cool", "Vivid", "Moody",
-        "B&W", "Soft", "Film", "Vintage", "Teal", "Mine"
+        "B&W", "Soft", "Film", "Vintage", "Teal",
+        "Noir", "Sepia", "Pastel", "Bleach", "Kodak", "Fuji", "Neon", "Sunset",
+        "Matte", "Cyber", "Pop", "Food", "Skin", "Forest", "Ocean", "Night",
+        "Mine"
     )
 
     private const val SH = 0
@@ -228,6 +231,66 @@ object GradeEngine {
             "Teal" -> {
                 tone(g, SH, 190f, 0.7f); tone(g, HI, 30f, 0.6f)
                 g.contrast = 0.2f; g.colors = 0.1f
+            }
+            "Noir" -> {
+                g.colors = -1f; g.contrast = 0.45f; g.brightness = -0.02f; g.vignette = 0.4f
+            }
+            "Sepia" -> {
+                tone(g, HI, 35f, 1f, 1f); tone(g, MID, 35f, 1f, 1f)
+                g.colors = -0.8f; g.contrast = 0.1f; g.fade = 0.2f; g.vignette = 0.2f
+            }
+            "Pastel" -> {
+                tone(g, HI, 330f, 0.25f); tone(g, SH, 200f, 0.12f)
+                g.contrast = -0.2f; g.colors = -0.15f; g.brightness = 0.1f; g.fade = 0.5f
+            }
+            "Bleach" -> {
+                g.colors = -0.5f; g.contrast = 0.45f; g.fade = 0.1f; g.vignette = 0.2f
+            }
+            "Kodak" -> {
+                tone(g, HI, 40f, 0.45f); tone(g, MID, 30f, 0.2f); tone(g, SH, 10f, 0.15f)
+                g.contrast = 0.15f; g.colors = 0.2f; g.fade = 0.15f; g.vignette = 0.15f
+            }
+            "Fuji" -> {
+                tone(g, SH, 160f, 0.35f); tone(g, MID, 150f, 0.15f); tone(g, HI, 110f, 0.15f)
+                g.contrast = 0.12f; g.colors = 0.1f; g.fade = 0.1f
+            }
+            "Neon" -> {
+                tone(g, SH, 270f, 0.5f); tone(g, MID, 200f, 0.2f); tone(g, HI, 330f, 0.4f)
+                g.contrast = 0.35f; g.colors = 0.35f; g.brightness = -0.03f; g.vignette = 0.35f
+            }
+            "Sunset" -> {
+                tone(g, HI, 25f, 0.7f); tone(g, MID, 20f, 0.35f); tone(g, SH, 300f, 0.3f)
+                g.contrast = 0.25f; g.colors = 0.3f; g.vignette = 0.25f
+            }
+            "Matte" -> {
+                g.contrast = -0.1f; g.colors = -0.1f; g.fade = 0.6f; g.brightness = 0.03f
+            }
+            "Cyber" -> {
+                tone(g, SH, 200f, 0.6f); tone(g, HI, 320f, 0.6f)
+                g.contrast = 0.3f; g.colors = 0.25f
+            }
+            "Pop" -> {
+                g.contrast = 0.3f; g.colors = 0.6f; g.brightness = 0.03f
+            }
+            "Food" -> {
+                tone(g, HI, 40f, 0.3f); tone(g, MID, 30f, 0.15f)
+                g.contrast = 0.2f; g.colors = 0.4f; g.brightness = 0.04f
+            }
+            "Skin" -> {
+                tone(g, MID, 30f, 0.2f); tone(g, HI, 25f, 0.15f)
+                g.contrast = 0.05f; g.colors = 0.05f; g.brightness = 0.06f; g.fade = 0.12f
+            }
+            "Forest" -> {
+                tone(g, MID, 120f, 0.3f); tone(g, SH, 160f, 0.3f); tone(g, HI, 70f, 0.2f)
+                g.contrast = 0.2f; g.colors = 0.3f
+            }
+            "Ocean" -> {
+                tone(g, HI, 190f, 0.3f); tone(g, SH, 220f, 0.4f); tone(g, MID, 200f, 0.25f)
+                g.contrast = 0.2f; g.colors = 0.3f
+            }
+            "Night" -> {
+                tone(g, SH, 220f, 0.3f); tone(g, HI, 40f, 0.15f)
+                g.brightness = 0.12f; g.contrast = 0.2f; g.colors = 0.2f
             }
         }
         return g
