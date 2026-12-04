@@ -97,11 +97,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressText: TextView
     private lateinit var strengthBar: SeekBar
     private lateinit var vignetteView: VignetteView
+    private lateinit var portraitOverlay: ImageView
     private lateinit var compareBtn: TextView
     private lateinit var lockBtn: TextView
 
     private var autoOn = false
     private var lastAnalysis = 0L
+    private var lastPortraitFrame = 0L
     private var autoCandidate = ""
     private var autoVotes = 0
     private var autoApplied = ""
@@ -357,6 +359,15 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(vignetteView, root.indexOfChild(previewView) + 1)
 
+        portraitOverlay = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(portraitOverlay, root.indexOfChild(previewView) + 1)
+
         burstBtn = sideChip("Burst: Off", 222)
         burstBtn.setOnClickListener { cycleBurst() }
         addBelowPanel(burstBtn)
@@ -506,8 +517,13 @@ class MainActivity : AppCompatActivity() {
         movingModeBtn.setTextColor(if (mode == 2) Color.YELLOW else Color.WHITE)
         burstBtn.alpha = if (mode == 0) 1f else 0.4f
         blurBtn.visibility = if (mode == 1) View.VISIBLE else View.GONE
+        portraitOverlay.visibility = if (mode == 1) View.VISIBLE else View.GONE
+        if (mode != 1) portraitOverlay.setImageDrawable(null)
         if (mode == 1) {
-            Toast.makeText(this, "Portrait: processing takes a few seconds", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this, "Portrait: tap the screen to choose focus when there is no person",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -718,6 +734,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyGradePreview(showOriginal: Boolean = false) {
         vignetteView.amount = if (showOriginal) 0f else grade.vignette
+        portraitOverlay.colorFilter =
+            if (showOriginal || GradeEngine.isNeutral(grade)) null else GradeEngine.filter(grade)
         val tv = findTextureView(previewView) ?: return
         if (showOriginal || GradeEngine.isNeutral(grade)) {
             tv.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -817,6 +835,8 @@ class MainActivity : AppCompatActivity() {
                 analysis.setAnalyzer(analysisExecutor) { image -> analyzeFrame(image) }
                 camera = provider.bindToLifecycle(this, selector, preview, capture, analysis)
                 imageCapture = capture
+                portraitOverlay.scaleX =
+                    if (lensFacing == CameraSelector.LENS_FACING_FRONT) -1f else 1f
                 camera?.cameraInfo?.zoomState?.observe(this) { state ->
                     val r = state.zoomRatio
                     zoomText.text = "%.1fx".format(r)
@@ -875,10 +895,29 @@ class MainActivity : AppCompatActivity() {
         return if (n == 0) 128f else s.toFloat() / n
     }
 
+    private fun portraitFrame(image: ImageProxy) {
+        val now = System.currentTimeMillis()
+        if (now - lastPortraitFrame < 100) return
+        lastPortraitFrame = now
+        val bmp: Bitmap? = try {
+            PortraitEngine.liveOverlay(image, blurLevel)
+        } catch (t: Throwable) {
+            null
+        }
+        if (bmp == null) return
+        runOnUiThread {
+            if (portrait) portraitOverlay.setImageBitmap(bmp)
+        }
+    }
+
     private fun analyzeFrame(image: ImageProxy) {
         try {
             if (fastActive) {
                 handleBurstFrame(image)
+                return
+            }
+            if (portrait && !busy) {
+                portraitFrame(image)
                 return
             }
             val now = System.currentTimeMillis()
@@ -1163,7 +1202,7 @@ class MainActivity : AppCompatActivity() {
                         uri?.let { showThumbnail(it) }
                         flashLabel(
                             if (result.person) "Portrait saved"
-                            else "No person found: centre focus used"
+                            else "No person found: focus point used"
                         )
                     }
                 }
@@ -1483,6 +1522,25 @@ class MainActivity : AppCompatActivity() {
         val cam = camera ?: return
         val point = previewView.meteringPointFactory.createPoint(x, y)
         cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+
+        val vw = previewView.width.toFloat()
+        val vh = previewView.height.toFloat()
+        if (vw > 0f && vh > 0f) {
+            val fx = x / vw
+            val fy = y / vh
+            val viewAspect = vw / vh
+            val imgAspect = 0.75f
+            var nx = fx
+            var ny = fy
+            if (viewAspect < imgAspect) {
+                nx = 0.5f + (fx - 0.5f) * (viewAspect / imgAspect)
+            } else {
+                ny = 0.5f + (fy - 0.5f) * (imgAspect / viewAspect)
+            }
+            PortraitEngine.focusX =
+                if (lensFacing == CameraSelector.LENS_FACING_FRONT) 1f - nx else nx
+            PortraitEngine.focusY = ny
+        }
 
         val density = resources.displayMetrics.density
         val size = 80f * density
