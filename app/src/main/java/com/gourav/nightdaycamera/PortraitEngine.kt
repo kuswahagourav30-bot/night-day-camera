@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import androidx.camera.core.ImageProxy
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
@@ -19,13 +20,320 @@ object PortraitEngine {
 
     class Result(val bytes: ByteArray, val person: Boolean)
 
-    private val segmenter by lazy {
+    @Volatile var focusX = 0.5f
+    @Volatile var focusY = 0.52f
+
+    private val photoSegmenter by lazy {
         Segmentation.getClient(
             SelfieSegmenterOptions.Builder()
                 .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
                 .build()
         )
     }
+
+    private val liveSegmenter by lazy {
+        Segmentation.getClient(
+            SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+                .build()
+        )
+    }
+
+    // ---------- Segmentation ----------
+
+    private fun segment(bmp: Bitmap, live: Boolean): FloatArray? {
+        var result: FloatArray? = null
+        val latch = CountDownLatch(1)
+        try {
+            val seg = if (live) liveSegmenter else photoSegmenter
+            seg.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener { m ->
+                    try {
+                        if (m.width == bmp.width && m.height == bmp.height) {
+                            val bb = m.buffer
+                            bb.rewind()
+                            val arr = FloatArray(m.width * m.height)
+                            for (i in arr.indices) arr[i] = bb.float
+                            result = arr
+                        }
+                    } catch (t: Throwable) {
+                        // ignore, fallback mask is used
+                    }
+                    latch.countDown()
+                }
+                .addOnFailureListener { latch.countDown() }
+        } catch (t: Throwable) {
+            latch.countDown()
+        }
+        latch.await(if (live) 400L else 10000L, TimeUnit.MILLISECONDS)
+        return result
+    }
+
+    // ---------- Filters ----------
+
+    private fun boxMean(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
+        val tmp = FloatArray(w * h)
+        val out = FloatArray(w * h)
+        val div = (2 * r + 1).toFloat()
+        for (y in 0 until h) {
+            val row = y * w
+            var s = 0f
+            for (i in -r..r) s += src[row + i.coerceIn(0, w - 1)]
+            for (x in 0 until w) {
+                tmp[row + x] = s / div
+                s += src[row + (x + r + 1).coerceIn(0, w - 1)] - src[row + (x - r).coerceIn(0, w - 1)]
+            }
+        }
+        for (x in 0 until w) {
+            var s = 0f
+            for (i in -r..r) s += tmp[i.coerceIn(0, h - 1) * w + x]
+            for (y in 0 until h) {
+                out[y * w + x] = s / div
+                s += tmp[(y + r + 1).coerceIn(0, h - 1) * w + x] - tmp[(y - r).coerceIn(0, h - 1) * w + x]
+            }
+        }
+        return out
+    }
+
+    private fun guided(guide: FloatArray, p: FloatArray, w: Int, h: Int, r: Int, eps: Float): FloatArray {
+        val n = w * h
+        val meanI = boxMean(guide, w, h, r)
+        val meanP = boxMean(p, w, h, r)
+        val corrI = boxMean(FloatArray(n) { guide[it] * guide[it] }, w, h, r)
+        val corrIp = boxMean(FloatArray(n) { guide[it] * p[it] }, w, h, r)
+        val a = FloatArray(n)
+        val b = FloatArray(n)
+        for (i in 0 until n) {
+            val varI = corrI[i] - meanI[i] * meanI[i]
+            val covIp = corrIp[i] - meanI[i] * meanP[i]
+            a[i] = covIp / (varI + eps)
+            b[i] = meanP[i] - a[i] * meanI[i]
+        }
+        val ma = boxMean(a, w, h, r)
+        val mb = boxMean(b, w, h, r)
+        return FloatArray(n) { (ma[it] * guide[it] + mb[it]).coerceIn(0f, 1f) }
+    }
+
+    private fun distanceFrom(mask: FloatArray, w: Int, h: Int): FloatArray {
+        val d = FloatArray(w * h) { if (mask[it] > 0.5f) 0f else 1e9f }
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                var v = d[i]
+                if (x > 0) v = min(v, d[i - 1] + 1f)
+                if (y > 0) {
+                    v = min(v, d[i - w] + 1f)
+                    if (x > 0) v = min(v, d[i - w - 1] + 1.414f)
+                    if (x < w - 1) v = min(v, d[i - w + 1] + 1.414f)
+                }
+                d[i] = v
+            }
+        }
+        for (y in h - 1 downTo 0) {
+            for (x in w - 1 downTo 0) {
+                val i = y * w + x
+                var v = d[i]
+                if (x < w - 1) v = min(v, d[i + 1] + 1f)
+                if (y < h - 1) {
+                    v = min(v, d[i + w] + 1f)
+                    if (x < w - 1) v = min(v, d[i + w + 1] + 1.414f)
+                    if (x > 0) v = min(v, d[i + w - 1] + 1.414f)
+                }
+                d[i] = v
+            }
+        }
+        return d
+    }
+
+    // ---------- Mask ----------
+
+    private fun ellipseMask(w: Int, h: Int): FloatArray {
+        val cx = focusX
+        val cy = focusY
+        val mask = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = (x / (w - 1f) - cx) / 0.28f
+                val dy = (y / (h - 1f) - cy) / 0.34f
+                val d = sqrt(dx * dx + dy * dy)
+                val t = ((d - 0.85f) / 0.45f).coerceIn(0f, 1f)
+                mask[y * w + x] = 1f - t * t * (3f - 2f * t)
+            }
+        }
+        return mask
+    }
+
+    private fun buildMask(
+        raw: FloatArray?, w: Int, h: Int, guideRgb: IntArray, scale: Float
+    ): Pair<FloatArray, Boolean> {
+        var person = false
+        if (raw != null && raw.size == w * h) {
+            var cnt = 0
+            for (v in raw) if (v > 0.5f) cnt++
+            person = cnt.toFloat() / raw.size >= 0.02f
+        }
+        if (person && raw != null) {
+            val luma = FloatArray(w * h) {
+                val c = guideRgb[it]
+                (0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) +
+                    0.114f * (c and 0xFF)) / 255f
+            }
+            val shaped = FloatArray(raw.size) {
+                val a = ((raw[it] - 0.3f) / 0.4f).coerceIn(0f, 1f)
+                a * a * (3f - 2f * a)
+            }
+            val r = max(2, (8 * scale).toInt())
+            val refined = guided(luma, shaped, w, h, r, 0.004f)
+            val out = FloatArray(refined.size) {
+                val a = ((refined[it] - 0.2f) / 0.6f).coerceIn(0f, 1f)
+                a * a * (3f - 2f * a)
+            }
+            return Pair(out, true)
+        }
+        return Pair(ellipseMask(w, h), false)
+    }
+
+    // ---------- Background with depth blur and bokeh ----------
+
+    private fun maskedBlurLevels(
+        rgb: IntArray, w: Int, h: Int, mask: FloatArray, radii: IntArray, passes: Int
+    ): Array<Array<FloatArray>> {
+        val n = w * h
+        val bgW = FloatArray(n) { 1f - mask[it] }
+        val r0 = FloatArray(n)
+        val g0 = FloatArray(n)
+        val b0 = FloatArray(n)
+        for (i in 0 until n) {
+            val c = rgb[i]
+            r0[i] = ((c shr 16) and 0xFF) * bgW[i]
+            g0[i] = ((c shr 8) and 0xFF) * bgW[i]
+            b0[i] = (c and 0xFF) * bgW[i]
+        }
+        return Array(radii.size) { k ->
+            var rr = r0
+            var gg = g0
+            var bb = b0
+            var ww = bgW
+            for (p in 0 until passes) {
+                rr = boxMean(rr, w, h, radii[k])
+                gg = boxMean(gg, w, h, radii[k])
+                bb = boxMean(bb, w, h, radii[k])
+                ww = boxMean(ww, w, h, radii[k])
+            }
+            val outR = FloatArray(n)
+            val outG = FloatArray(n)
+            val outB = FloatArray(n)
+            for (i in 0 until n) {
+                val wt = ww[i]
+                if (wt > 0.02f) {
+                    outR[i] = (rr[i] / wt).coerceIn(0f, 255f)
+                    outG[i] = (gg[i] / wt).coerceIn(0f, 255f)
+                    outB[i] = (bb[i] / wt).coerceIn(0f, 255f)
+                } else {
+                    val c = rgb[i]
+                    outR[i] = ((c shr 16) and 0xFF).toFloat()
+                    outG[i] = ((c shr 8) and 0xFF).toFloat()
+                    outB[i] = (c and 0xFF).toFloat()
+                }
+            }
+            arrayOf(outR, outG, outB)
+        }
+    }
+
+    private fun backgroundLayer(
+        rgb: IntArray, w: Int, h: Int, mask: FloatArray, level: Int, scale: Float, passes: Int
+    ): IntArray {
+        val base = when (level) {
+            1 -> intArrayOf(3, 6, 10)
+            2 -> intArrayOf(4, 9, 16)
+            else -> intArrayOf(6, 13, 24)
+        }
+        val radii = IntArray(3) { max(1, (base[it] * scale).toInt()) }
+        val lv = maskedBlurLevels(rgb, w, h, mask, radii, passes)
+        val dist = distanceFrom(mask, w, h)
+        val dMax = 0.22f * max(w, h)
+
+        val hl = FloatArray(w * h)
+        for (i in hl.indices) {
+            val c = rgb[i]
+            val l = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) +
+                0.114f * (c and 0xFF)
+            hl[i] = ((l - 205f) / 50f).coerceIn(0f, 1f) * (1f - mask[i])
+        }
+        var hb = hl
+        for (p in 0 until passes) hb = boxMean(hb, w, h, radii[1])
+
+        val out = IntArray(w * h)
+        for (i in out.indices) {
+            val t = (dist[i] / dMax).coerceIn(0f, 1f) * 2f
+            val i0 = if (t < 1f) 0 else 1
+            val i1 = i0 + 1
+            val f = if (t < 1f) t else t - 1f
+            val glow = hb[i] * 130f
+            val r = ((lv[i0][0][i] * (1f - f) + lv[i1][0][i] * f) + glow) * 0.96f
+            val g = ((lv[i0][1][i] * (1f - f) + lv[i1][1][i] * f) + glow) * 0.96f
+            val b = ((lv[i0][2][i] * (1f - f) + lv[i1][2][i] * f) + glow) * 0.96f
+            val ri = r.toInt().coerceIn(0, 255)
+            val gi = g.toInt().coerceIn(0, 255)
+            val bi = b.toInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+        }
+        return out
+    }
+
+    // ---------- Live preview overlay ----------
+
+    fun liveOverlay(image: ImageProxy, blurLevel: Int): Bitmap? {
+        val rot = image.imageInfo.rotationDegrees
+        val step = 4
+        val sw = image.width / step
+        val sh = image.height / step
+        if (sw < 8 || sh < 8) return null
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        val yb = yP.buffer
+        val ub = uP.buffer
+        val vb = vP.buffer
+        val ints = IntArray(sw * sh)
+        for (y in 0 until sh) {
+            val yy = y * step
+            for (x in 0 until sw) {
+                val xx = x * step
+                val yv = yb.get(yy * yP.rowStride + xx).toInt() and 0xFF
+                val uIdx = (yy / 2) * uP.rowStride + (xx / 2) * uP.pixelStride
+                val vIdx = (yy / 2) * vP.rowStride + (xx / 2) * vP.pixelStride
+                val u = (ub.get(uIdx).toInt() and 0xFF) - 128
+                val v = (vb.get(vIdx).toInt() and 0xFF) - 128
+                val r = (yv + 1.402f * v).toInt().coerceIn(0, 255)
+                val g = (yv - 0.344f * u - 0.714f * v).toInt().coerceIn(0, 255)
+                val b = (yv + 1.772f * u).toInt().coerceIn(0, 255)
+                ints[y * sw + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        var bmp = Bitmap.createBitmap(ints, sw, sh, Bitmap.Config.ARGB_8888)
+        if (rot != 0) {
+            val m = Matrix()
+            m.postRotate(rot.toFloat())
+            bmp = Bitmap.createBitmap(bmp, 0, 0, sw, sh, m, true)
+        }
+        val w = bmp.width
+        val h = bmp.height
+        val rgb = IntArray(w * h)
+        bmp.getPixels(rgb, 0, w, 0, 0, w, h)
+        val scale = max(w, h) / 640f
+        val raw = segment(bmp, true)
+        val mp = buildMask(raw, w, h, rgb, scale)
+        val mask = mp.first
+        val bg = backgroundLayer(rgb, w, h, mask, blurLevel, scale, 2)
+        for (i in bg.indices) {
+            val a = ((1f - mask[i]) * 255f).toInt().coerceIn(0, 255)
+            bg[i] = (a shl 24) or (bg[i] and 0x00FFFFFF)
+        }
+        return Bitmap.createBitmap(bg, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // ---------- Final photo ----------
 
     fun process(jpeg: ByteArray, rotation: Int, grade: GradeState, blurLevel: Int): Result? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -51,9 +359,9 @@ object PortraitEngine {
         if (!GradeEngine.isNeutral(grade)) gradePaint.colorFilter = GradeEngine.filter(grade)
         val plainPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-        val scale = 640f / max(w, h).toFloat()
-        val sw = max(2, (w * scale).toInt())
-        val sh = max(2, (h * scale).toInt())
+        val shrink = 640f / max(w, h).toFloat()
+        val sw = max(2, (w * shrink).toInt())
+        val sh = max(2, (h * shrink).toInt())
         val small = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
         val smallGraded = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
         val m2 = Matrix(mat)
@@ -65,75 +373,20 @@ object PortraitEngine {
         Canvas(out).drawBitmap(bmp, mat, gradePaint)
         bmp.recycle()
 
-        var maskArr: FloatArray? = null
-        var mw = sw
-        var mh = sh
-        val latch = CountDownLatch(1)
-        try {
-            segmenter.process(InputImage.fromBitmap(small, 0))
-                .addOnSuccessListener { m ->
-                    try {
-                        val bb = m.buffer
-                        bb.rewind()
-                        val w0 = m.width
-                        val h0 = m.height
-                        val arr = FloatArray(w0 * h0)
-                        for (i in arr.indices) arr[i] = bb.float
-                        mw = w0
-                        mh = h0
-                        maskArr = arr
-                    } catch (t: Throwable) {
-                        // ignore, fallback mask is used
-                    }
-                    latch.countDown()
-                }
-                .addOnFailureListener { latch.countDown() }
-        } catch (t: Throwable) {
-            latch.countDown()
-        }
-        latch.await(10, TimeUnit.SECONDS)
+        val scale = max(sw, sh) / 640f
+        val smallRgb = IntArray(sw * sh)
+        small.getPixels(smallRgb, 0, sw, 0, 0, sw, sh)
+        val raw = segment(small, false)
         small.recycle()
+        val mp = buildMask(raw, sw, sh, smallRgb, scale)
+        val mask = mp.first
+        val person = mp.second
 
-        val arr = maskArr
-        var person = false
-        if (arr != null && arr.size == mw * mh) {
-            var cnt = 0
-            for (v in arr) if (v > 0.5f) cnt++
-            if (cnt.toFloat() / arr.size >= 0.02f) person = true
-        }
-        val mask: FloatArray
-        if (person && arr != null) {
-            mask = FloatArray(arr.size)
-            for (i in arr.indices) {
-                val a = ((arr[i] - 0.3f) / 0.4f).coerceIn(0f, 1f)
-                mask[i] = a * a * (3f - 2f * a)
-            }
-        } else {
-            mw = sw
-            mh = sh
-            mask = FloatArray(sw * sh)
-            for (y in 0 until sh) {
-                for (x in 0 until sw) {
-                    val dx = (x / (sw - 1f) - 0.5f) / 0.30f
-                    val dy = (y / (sh - 1f) - 0.52f) / 0.36f
-                    val d = sqrt(dx * dx + dy * dy)
-                    val t = ((d - 0.85f) / 0.45f).coerceIn(0f, 1f)
-                    mask[y * sw + x] = 1f - t * t * (3f - 2f * t)
-                }
-            }
-        }
-
-        val pix = IntArray(sw * sh)
-        smallGraded.getPixels(pix, 0, sw, 0, 0, sw, sh)
+        val gradedRgb = IntArray(sw * sh)
+        smallGraded.getPixels(gradedRgb, 0, sw, 0, 0, sw, sh)
         smallGraded.recycle()
-        val radius = when (blurLevel) {
-            1 -> 5
-            2 -> 9
-            else -> 14
-        }
-        var blurred = pix
-        for (i in 0 until 3) blurred = boxBlur(blurred, sw, sh, radius)
-        val bgSmall = Bitmap.createBitmap(blurred, sw, sh, Bitmap.Config.ARGB_8888)
+        val bgInts = backgroundLayer(gradedRgb, sw, sh, mask, blurLevel, scale, 3)
+        val bgSmall = Bitmap.createBitmap(bgInts, sw, sh, Bitmap.Config.ARGB_8888)
         val bgFull = Bitmap.createScaledBitmap(bgSmall, w, h, true)
         bgSmall.recycle()
 
@@ -141,21 +394,21 @@ object PortraitEngine {
         val mx1 = IntArray(w)
         val mfx = FloatArray(w)
         for (x in 0 until w) {
-            val f = x * (mw - 1f) / (w - 1f)
-            val i0 = min(f.toInt(), mw - 1)
+            val f = x * (sw - 1f) / (w - 1f)
+            val i0 = min(f.toInt(), sw - 1)
             mx0[x] = i0
-            mx1[x] = min(i0 + 1, mw - 1)
+            mx1[x] = min(i0 + 1, sw - 1)
             mfx[x] = f - i0
         }
         val rowFg = IntArray(w)
         val rowBg = IntArray(w)
         for (y in 0 until h) {
-            val f = y * (mh - 1f) / (h - 1f)
-            val j0 = min(f.toInt(), mh - 1)
-            val j1 = min(j0 + 1, mh - 1)
+            val f = y * (sh - 1f) / (h - 1f)
+            val j0 = min(f.toInt(), sh - 1)
+            val j1 = min(j0 + 1, sh - 1)
             val fy = f - j0
-            val b0 = j0 * mw
-            val b1 = j1 * mw
+            val b0 = j0 * sw
+            val b1 = j1 * sw
             out.getPixels(rowFg, 0, w, 0, y, w, 1)
             bgFull.getPixels(rowBg, 0, w, 0, y, w, 1)
             for (x in 0 until w) {
@@ -184,44 +437,5 @@ object PortraitEngine {
         out.compress(Bitmap.CompressFormat.JPEG, 100, bos)
         out.recycle()
         return Result(bos.toByteArray(), person)
-    }
-
-    private fun boxBlur(src: IntArray, w: Int, h: Int, r: Int): IntArray {
-        val tmp = IntArray(w * h)
-        blurPass(src, tmp, w, h, r, true)
-        val dst = IntArray(w * h)
-        blurPass(tmp, dst, w, h, r, false)
-        return dst
-    }
-
-    private fun blurPass(
-        src: IntArray, dst: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean
-    ) {
-        val lines = if (horizontal) h else w
-        val len = if (horizontal) w else h
-        val div = 2 * r + 1
-        for (line in 0 until lines) {
-            var sr = 0
-            var sg = 0
-            var sb = 0
-            for (i in -r..r) {
-                val c = i.coerceIn(0, len - 1)
-                val p = src[if (horizontal) line * w + c else c * w + line]
-                sr += (p shr 16) and 0xFF
-                sg += (p shr 8) and 0xFF
-                sb += p and 0xFF
-            }
-            for (i in 0 until len) {
-                val o = if (horizontal) line * w + i else i * w + line
-                dst[o] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val ca = (i + r + 1).coerceIn(0, len - 1)
-                val cr = (i - r).coerceIn(0, len - 1)
-                val add = src[if (horizontal) line * w + ca else ca * w + line]
-                val rem = src[if (horizontal) line * w + cr else cr * w + line]
-                sr += ((add shr 16) and 0xFF) - ((rem shr 16) and 0xFF)
-                sg += ((add shr 8) and 0xFF) - ((rem shr 8) and 0xFF)
-                sb += (add and 0xFF) - (rem and 0xFF)
-            }
-        }
     }
 }
