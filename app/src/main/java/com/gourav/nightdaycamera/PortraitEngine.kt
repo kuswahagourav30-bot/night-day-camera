@@ -53,7 +53,10 @@ object PortraitEngine {
                             val bb = m.buffer
                             bb.rewind()
                             val arr = FloatArray(m.width * m.height)
-                            for (i in arr.indices) arr[i] = bb.float
+                            for (i in arr.indices) {
+                                val v = bb.float
+                                arr[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+                            }
                             result = arr
                         }
                     } catch (t: Throwable) {
@@ -164,28 +167,31 @@ object PortraitEngine {
     }
 
     private fun buildMask(
-        raw: FloatArray?, w: Int, h: Int, guideRgb: IntArray, scale: Float
+        raw: FloatArray?, w: Int, h: Int, guideRgb: IntArray, scale: Float, refine: Boolean
     ): Pair<FloatArray, Boolean> {
         var person = false
         if (raw != null && raw.size == w * h) {
             var cnt = 0
             for (v in raw) if (v > 0.5f) cnt++
-            person = cnt.toFloat() / raw.size >= 0.02f
+            val coverage = cnt.toFloat() / raw.size
+            person = coverage >= 0.02f && coverage <= 0.97f
         }
         if (person && raw != null) {
+            val shaped = FloatArray(raw.size) {
+                val a = ((raw[it] - 0.3f) / 0.4f).coerceIn(0f, 1f)
+                a * a * (3f - 2f * a)
+            }
+            if (!refine) return Pair(shaped, true)
             val luma = FloatArray(w * h) {
                 val c = guideRgb[it]
                 (0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) +
                     0.114f * (c and 0xFF)) / 255f
             }
-            val shaped = FloatArray(raw.size) {
-                val a = ((raw[it] - 0.3f) / 0.4f).coerceIn(0f, 1f)
-                a * a * (3f - 2f * a)
-            }
             val r = max(2, (8 * scale).toInt())
             val refined = guided(luma, shaped, w, h, r, 0.004f)
             val out = FloatArray(refined.size) {
-                val a = ((refined[it] - 0.2f) / 0.6f).coerceIn(0f, 1f)
+                val v = refined[it]
+                val a = if (v.isFinite()) ((v - 0.2f) / 0.6f).coerceIn(0f, 1f) else shaped[it]
                 a * a * (3f - 2f * a)
             }
             return Pair(out, true)
@@ -273,22 +279,22 @@ object PortraitEngine {
             val r = ((lv[i0][0][i] * (1f - f) + lv[i1][0][i] * f) + glow) * 0.96f
             val g = ((lv[i0][1][i] * (1f - f) + lv[i1][1][i] * f) + glow) * 0.96f
             val b = ((lv[i0][2][i] * (1f - f) + lv[i1][2][i] * f) + glow) * 0.96f
-            val ri = r.toInt().coerceIn(0, 255)
-            val gi = g.toInt().coerceIn(0, 255)
-            val bi = b.toInt().coerceIn(0, 255)
+            val ri = if (r.isFinite()) r.toInt().coerceIn(0, 255) else 0
+            val gi = if (g.isFinite()) g.toInt().coerceIn(0, 255) else 0
+            val bi = if (b.isFinite()) b.toInt().coerceIn(0, 255) else 0
             out[i] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
         }
         return out
     }
 
-    // ---------- Live preview overlay ----------
+    // ---------- Live preview: full portrait frame from one camera frame ----------
 
     fun liveOverlay(image: ImageProxy, blurLevel: Int): Bitmap? {
         val rot = image.imageInfo.rotationDegrees
-        val step = 4
+        val step = 2
         val sw = image.width / step
         val sh = image.height / step
-        if (sw < 8 || sh < 8) return null
+        if (sw < 16 || sh < 16) return null
         val yP = image.planes[0]
         val uP = image.planes[1]
         val vP = image.planes[2]
@@ -319,18 +325,64 @@ object PortraitEngine {
         }
         val w = bmp.width
         val h = bmp.height
-        val rgb = IntArray(w * h)
-        bmp.getPixels(rgb, 0, w, 0, 0, w, h)
-        val scale = max(w, h) / 640f
-        val raw = segment(bmp, true)
-        val mp = buildMask(raw, w, h, rgb, scale)
-        val mask = mp.first
-        val bg = backgroundLayer(rgb, w, h, mask, blurLevel, scale, 2)
-        for (i in bg.indices) {
-            val a = ((1f - mask[i]) * 255f).toInt().coerceIn(0, 255)
-            bg[i] = (a shl 24) or (bg[i] and 0x00FFFFFF)
+        val fullRgb = IntArray(w * h)
+        bmp.getPixels(fullRgb, 0, w, 0, 0, w, h)
+
+        val smW = max(2, w / 2)
+        val smH = max(2, h / 2)
+        val small = Bitmap.createScaledBitmap(bmp, smW, smH, true)
+        val smRgb = IntArray(smW * smH)
+        small.getPixels(smRgb, 0, smW, 0, 0, smW, smH)
+        val scale = max(smW, smH) / 640f
+
+        val raw = segment(small, true)
+        val mask = buildMask(raw, smW, smH, smRgb, scale, false).first
+
+        val bgSmallInts = backgroundLayer(smRgb, smW, smH, mask, blurLevel, scale, 2)
+        val bgSmall = Bitmap.createBitmap(bgSmallInts, smW, smH, Bitmap.Config.ARGB_8888)
+        val bgFull = Bitmap.createScaledBitmap(bgSmall, w, h, true)
+        val bgRgb = IntArray(w * h)
+        bgFull.getPixels(bgRgb, 0, w, 0, 0, w, h)
+
+        val mx0 = IntArray(w)
+        val mx1 = IntArray(w)
+        val mfx = FloatArray(w)
+        for (x in 0 until w) {
+            val f = x * (smW - 1f) / (w - 1f)
+            val i0 = min(f.toInt(), smW - 1)
+            mx0[x] = i0
+            mx1[x] = min(i0 + 1, smW - 1)
+            mfx[x] = f - i0
         }
-        return Bitmap.createBitmap(bg, w, h, Bitmap.Config.ARGB_8888)
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            val f = y * (smH - 1f) / (h - 1f)
+            val j0 = min(f.toInt(), smH - 1)
+            val j1 = min(j0 + 1, smH - 1)
+            val fy = f - j0
+            val b0 = j0 * smW
+            val b1 = j1 * smW
+            for (x in 0 until w) {
+                val fx = mfx[x]
+                val top = mask[b0 + mx0[x]] * (1f - fx) + mask[b0 + mx1[x]] * fx
+                val bot = mask[b1 + mx0[x]] * (1f - fx) + mask[b1 + mx1[x]] * fx
+                val a = top * (1f - fy) + bot * fy
+                val i = y * w + x
+                val p = fullRgb[i]
+                val q = bgRgb[i]
+                if (a >= 0.995f) {
+                    out[i] = p
+                } else if (a <= 0.005f) {
+                    out[i] = q
+                } else {
+                    val rr = (((p shr 16) and 0xFF) * a + ((q shr 16) and 0xFF) * (1f - a)).toInt()
+                    val gg = (((p shr 8) and 0xFF) * a + ((q shr 8) and 0xFF) * (1f - a)).toInt()
+                    val bb = ((p and 0xFF) * a + (q and 0xFF) * (1f - a)).toInt()
+                    out[i] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+                }
+            }
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
     // ---------- Final photo ----------
@@ -378,7 +430,7 @@ object PortraitEngine {
         small.getPixels(smallRgb, 0, sw, 0, 0, sw, sh)
         val raw = segment(small, false)
         small.recycle()
-        val mp = buildMask(raw, sw, sh, smallRgb, scale)
+        val mp = buildMask(raw, sw, sh, smallRgb, scale, true)
         val mask = mp.first
         val person = mp.second
 
