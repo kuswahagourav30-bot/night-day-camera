@@ -281,7 +281,7 @@ class MainActivity : AppCompatActivity() {
         timerBtn.setOnClickListener { cycleTimer() }
         gridBtn.setOnClickListener { toggleGrid() }
         dayBtn.setOnClickListener { selectMode(true) }
-        nightBtn.setOnClickListener { selectMode(false) }
+        nightBtn.setOnClickListener { startActivity(Intent(this, NightActivity::class.java)) }
         thumbnail.setOnClickListener { openGallery() }
         autoBtn.setOnClickListener { toggleAuto() }
         zoom1.setOnClickListener { setZoom(1f) }
