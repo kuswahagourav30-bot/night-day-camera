@@ -282,6 +282,7 @@ class MainActivity : AppCompatActivity() {
         gridBtn.setOnClickListener { toggleGrid() }
         dayBtn.setOnClickListener { selectMode(true) }
         nightBtn.setOnClickListener { startActivity(Intent(this, NightActivity::class.java)) }
+                AutoFocus.attach(this, previewView, { camera }, { startCamera() }, { !busy })
         thumbnail.setOnClickListener { openGallery() }
         autoBtn.setOnClickListener { toggleAuto() }
         zoom1.setOnClickListener { setZoom(1f) }
