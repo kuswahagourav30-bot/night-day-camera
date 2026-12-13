@@ -3,6 +3,7 @@ package com.gourav.nightdaycamera
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -23,10 +24,12 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ExifInterface
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -34,11 +37,14 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -101,9 +107,9 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var ring: RingView
     private lateinit var info: TextView
     private lateinit var levelChip: TextView
-    private lateinit var sliderBox: LinearLayout
-    private lateinit var sliderLabel: TextView
-    private lateinit var slider: SeekBar
+    private lateinit var thumb: ImageView
+    private lateinit var panel: LinearLayout
+    private lateinit var panelScroll: ScrollView
     private val chips = LinkedHashMap<String, TextView>()
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
@@ -113,6 +119,8 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private var isoMin = 100
     private var isoMax = 3200
     private var evStep = 0f
+    private var lastUri: Uri? = null
+    private var lastMime = "image/jpeg"
 
     private val wbNames = arrayOf("Auto", "Daylight", "Cloudy", "Tungsten", "Fluor")
     private val wbModes = intArrayOf(
@@ -124,8 +132,9 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     )
     private val modeNames = arrayOf("Photo", "Night stack", "Time-lapse")
     private val timerVals = intArrayOf(0, 3, 5, 10)
-    private val framesVals = intArrayOf(20, 40, 60)
     private val speeds = intArrayOf(15, 30, 60, 120, 240, 480, 960)
+    private val lapseMins = intArrayOf(1, 2, 5, 10, 30)
+    private val filterNames = listOf("None") + GradeEngine.presetNames.filter { it != "Mine" }
 
     private var isoP = 0
     private var shP = 0
@@ -136,11 +145,15 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private var selected = ""
     private var modeIdx = 0
     private var timerIdx = 0
-    private var framesIdx = 1
+    private var framesN = 40
     private var speedIdx = 1
+    private var lapseMinIdx = 1
+    private var filterIdx = 0
+    private var filterStrength = 100
     private var gridOn = false
     private var running = false
     private var cancel = false
+    private var lapseLock = false
     private var levelTick = 0
 
     @Volatile private var wantFrame = false
@@ -188,6 +201,15 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private fun shText(ns: Long): String =
         if (ns >= 100_000_000L) String.format("%.1fs", ns / 1e9) else "1/" + (1e9 / ns).toInt()
 
+    private fun focusText(): String =
+        if (afOn) "Auto" else if (focP == 0) "Inf" else String.format("%.2fm", 1f / diopter())
+
+    private fun filterState(): GradeState? =
+        if (filterIdx == 0) null
+        else GradeEngine.preset(filterNames[filterIdx]).scaled(filterStrength / 100f)
+
+    // ---------- UI ----------
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val full = ViewGroup.LayoutParams.MATCH_PARENT
@@ -195,6 +217,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         previewView = PreviewView(this)
+        previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         root.addView(previewView, FrameLayout.LayoutParams(full, full))
         gridView = GridOverlayView(this)
         gridView.visibility = View.GONE
@@ -202,9 +225,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
 
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
-        for (key in listOf(
-            "day", "mode", "iso", "sh", "ev", "wb", "focus", "af", "timer", "grid", "frames", "speed"
-        )) {
+        for (key in listOf("day", "mode", "iso", "sh", "ev", "wb", "focus", "timer", "grid", "filter")) {
             val c = chip("")
             chips[key] = c
             c.setOnClickListener { onChip(key) }
@@ -236,26 +257,53 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        sliderBox = LinearLayout(this)
-        sliderBox.orientation = LinearLayout.VERTICAL
-        sliderBox.visibility = View.GONE
-        sliderLabel = chip("")
-        sliderBox.addView(
-            sliderLabel,
-            LinearLayout.LayoutParams(wrap, wrap).apply { gravity = Gravity.CENTER_HORIZONTAL }
-        )
-        slider = SeekBar(this)
-        slider.max = 100
-        sliderBox.addView(slider, LinearLayout.LayoutParams(full, wrap))
+        panel = LinearLayout(this)
+        panel.orientation = LinearLayout.VERTICAL
+        panel.setPadding(dp(10), dp(8), dp(10), dp(10))
+        panel.background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(Color.argb(175, 0, 0, 0))
+        }
+        panelScroll = ScrollView(this)
+        panelScroll.visibility = View.GONE
+        panelScroll.addView(panel)
         root.addView(
-            sliderBox,
-            FrameLayout.LayoutParams(full, wrap).apply {
-                gravity = Gravity.BOTTOM
-                bottomMargin = dp(150)
-                marginStart = dp(30)
-                marginEnd = dp(30)
+            panelScroll,
+            FrameLayout.LayoutParams(dp(190), wrap).apply {
+                gravity = Gravity.END or Gravity.TOP
+                topMargin = dp(150)
+                marginEnd = dp(8)
             }
         )
+
+        thumb = ImageView(this)
+        thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+        thumb.background = GradientDrawable().apply {
+            cornerRadius = 16f
+            setColor(Color.DKGRAY)
+        }
+        thumb.clipToOutline = true
+        root.addView(
+            thumb,
+            FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                bottomMargin = dp(50)
+                marginStart = dp(30)
+            }
+        )
+        thumb.setOnClickListener {
+            val u = lastUri
+            if (u != null) {
+                try {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW).setDataAndType(u, lastMime)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    )
+                } catch (t: Throwable) {
+                    // no viewer
+                }
+            }
+        }
 
         val box = FrameLayout(this)
         ring = RingView(this)
@@ -276,26 +324,6 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         setContentView(root)
 
         box.setOnClickListener { onShutter() }
-        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                when (selected) {
-                    "iso" -> isoP = p
-                    "sh" -> shP = p
-                    "ev" -> evP = p
-                    "wb" -> wbP = p
-                    "focus" -> {
-                        focP = p
-                        afOn = false
-                    }
-                }
-                refreshChips()
-                applyLive()
-            }
-
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
-            override fun onStopTrackingTouch(sb: SeekBar?) {}
-        })
         previewView.setOnTouchListener { v, e ->
             if (e.action == MotionEvent.ACTION_UP && afOn) {
                 val p = previewView.meteringPointFactory.createPoint(e.x, e.y)
@@ -305,6 +333,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             true
         }
         refreshChips()
+        AutoFocus.attach(this, previewView, { camera }, { }, { afOn && !running })
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -344,57 +373,18 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
 
-    // ---------- Chips and slider ----------
+    // ---------- Chips and right-side panel ----------
 
     private fun onChip(key: String) {
+        if (key == "day") {
+            finish()
+            return
+        }
         if (running) return
-        when (key) {
-            "day" -> {
-                finish()
-                return
-            }
-            "iso", "sh", "ev", "wb", "focus" -> {
-                toggleSlider(key)
-                return
-            }
-            "mode" -> {
-                modeIdx = (modeIdx + 1) % 3
-                if (modeIdx == 1) {
-                    afOn = false
-                    focP = 0
-                } else {
-                    afOn = true
-                }
-            }
-            "af" -> afOn = !afOn
-            "timer" -> timerIdx = (timerIdx + 1) % timerVals.size
-            "grid" -> gridOn = !gridOn
-            "frames" -> framesIdx = (framesIdx + 1) % framesVals.size
-            "speed" -> speedIdx = (speedIdx + 1) % speeds.size
-        }
-        refreshChips()
-        applyLive()
-    }
-
-    private fun toggleSlider(key: String) {
         selected = if (selected == key) "" else key
-        if (selected.isEmpty()) {
-            sliderBox.visibility = View.GONE
-        } else {
-            slider.progress = when (selected) {
-                "iso" -> isoP
-                "sh" -> shP
-                "ev" -> evP
-                "wb" -> wbP
-                else -> focP
-            }
-            sliderBox.visibility = View.VISIBLE
-        }
+        buildPanel()
         refreshChips()
     }
-
-    private fun focusText(): String =
-        if (afOn) "Auto" else if (focP == 0) "Inf" else String.format("%.2fm", 1f / diopter())
 
     private fun refreshChips() {
         val iso = isoValue()
@@ -406,22 +396,183 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         chips["ev"]?.text = String.format("EV: %+.1f", evValue())
         chips["wb"]?.text = "WB: " + wbNames[wbIdx()]
         chips["focus"]?.text = "Focus: " + focusText()
-        chips["af"]?.text = "AF: " + (if (afOn) "On" else "Off")
         chips["timer"]?.text = "Timer: " + (if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]}s")
         chips["grid"]?.text = "Grid: " + (if (gridOn) "On" else "Off")
-        chips["frames"]?.text = "Frames: " + framesVals[framesIdx]
-        chips["speed"]?.text = "Speed: " + speeds[speedIdx] + "x"
-        chips["frames"]?.visibility = if (modeIdx == 1) View.VISIBLE else View.GONE
-        chips["speed"]?.visibility = if (modeIdx == 2) View.VISIBLE else View.GONE
+        chips["filter"]?.text = "Filter: " + filterNames[filterIdx]
         for ((k, c) in chips) c.setTextColor(if (k == selected) Color.YELLOW else Color.WHITE)
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
-        sliderLabel.text = when (selected) {
-            "iso" -> "ISO: " + (if (iso == 0) "Auto" else iso.toString())
-            "sh" -> "Shutter: " + (if (sh == 0L) "Auto" else shText(sh))
-            "ev" -> String.format("EV: %+.1f", evValue())
-            "wb" -> "WB: " + wbNames[wbIdx()]
-            "focus" -> "Focus: " + focusText()
-            else -> ""
+        applyPreviewFilter()
+    }
+
+    private fun addText(t: String, hot: Boolean = false): TextView {
+        val tv = TextView(this)
+        tv.text = t
+        tv.setTextColor(if (hot) Color.YELLOW else Color.WHITE)
+        tv.textSize = 13f
+        tv.setPadding(0, dp(6), 0, dp(2))
+        panel.addView(tv)
+        return tv
+    }
+
+    private fun addSlider(label: String, get: () -> Int, set: (Int) -> Unit, text: () -> String) {
+        val tv = addText(label + ": " + text())
+        val sb = SeekBar(this)
+        sb.max = 100
+        sb.progress = get()
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                set(p)
+                tv.text = label + ": " + text()
+                refreshChips()
+                applyLive()
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        panel.addView(sb)
+    }
+
+    private fun addStepper(label: String, text: () -> String, rebuild: Boolean, onStep: (Int) -> Unit) {
+        addText(label)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        val minus = chip("-")
+        val plus = chip("+")
+        val value = TextView(this)
+        value.text = text()
+        value.setTextColor(Color.YELLOW)
+        value.textSize = 13f
+        value.gravity = Gravity.CENTER
+        val step = { d: Int ->
+            onStep(d)
+            refreshChips()
+            applyLive()
+            if (rebuild) buildPanel() else value.text = text()
+        }
+        minus.setOnClickListener { step(-1) }
+        plus.setOnClickListener { step(1) }
+        row.addView(minus)
+        row.addView(value, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(plus)
+        panel.addView(row)
+    }
+
+    private fun addToggle(label: String, get: () -> Boolean, set: (Boolean) -> Unit) {
+        val c = chip(label + ": " + (if (get()) "On" else "Off"))
+        c.setOnClickListener {
+            set(!get())
+            c.text = label + ": " + (if (get()) "On" else "Off")
+            refreshChips()
+            applyLive()
+        }
+        panel.addView(
+            c,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        )
+    }
+
+    private fun isoSlider() = addSlider(
+        "ISO", { isoP }, { isoP = it },
+        { if (isoValue() == 0) "Auto" else isoValue().toString() }
+    )
+
+    private fun shSlider(label: String) = addSlider(
+        label, { shP }, { shP = it },
+        { if (shValue() == 0L) "Auto" else shText(shValue()) }
+    )
+
+    private fun focusControls() {
+        addToggle("Autofocus", { afOn }, { afOn = it })
+        addSlider(
+            "Manual focus", { focP }, {
+                focP = it
+                afOn = false
+            }, { if (focP == 0) "Inf" else String.format("%.2fm", 1f / diopter()) }
+        )
+    }
+
+    private fun buildPanel() {
+        panel.removeAllViews()
+        panelScroll.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+        when (selected) {
+            "mode" -> {
+                addStepper("Mode", { modeNames[modeIdx] }, true) { d ->
+                    modeIdx = (modeIdx + d + 3) % 3
+                    afOn = modeIdx != 1
+                    if (modeIdx == 1) focP = 0
+                }
+                when (modeIdx) {
+                    0 -> addStepper(
+                        "Timer", { if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]} s" }, false
+                    ) { d -> timerIdx = (timerIdx + d + timerVals.size) % timerVals.size }
+                    1 -> {
+                        addStepper("Frames", { framesN.toString() }, true) { d ->
+                            framesN = (framesN + d * 10).coerceIn(10, 100)
+                        }
+                        shSlider("Shutter per frame")
+                        isoSlider()
+                        focusControls()
+                        val per = if (shValue() != 0L) shValue() else expMax
+                        addText(String.format("Total about %.0f s", framesN * per / 1e9), true)
+                    }
+                    else -> {
+                        addStepper("Speed", { speeds[speedIdx].toString() + "x" }, true) { d ->
+                            speedIdx = (speedIdx + d + speeds.size) % speeds.size
+                        }
+                        addStepper("Record up to", { lapseMins[lapseMinIdx].toString() + " min" }, true) { d ->
+                            lapseMinIdx = (lapseMinIdx + d + lapseMins.size) % lapseMins.size
+                        }
+                        val sec = lapseMins[lapseMinIdx] * 60f
+                        addText(String.format("Video about %.0f s at 30 fps", sec / speeds[speedIdx]), true)
+                        addText("Exposure and white balance stay locked while recording")
+                        focusControls()
+                    }
+                }
+            }
+            "iso" -> isoSlider()
+            "sh" -> shSlider("Shutter")
+            "ev" -> addSlider("EV", { evP }, { evP = it }, { String.format("%+.1f", evValue()) })
+            "wb" -> addSlider("White balance", { wbP }, { wbP = it }, { wbNames[wbIdx()] })
+            "focus" -> focusControls()
+            "timer" -> addStepper(
+                "Timer", { if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]} s" }, false
+            ) { d -> timerIdx = (timerIdx + d + timerVals.size) % timerVals.size }
+            "grid" -> addToggle("Grid", { gridOn }, { gridOn = it })
+            "filter" -> {
+                addStepper("Filter", { filterNames[filterIdx] }, false) { d ->
+                    filterIdx = (filterIdx + d + filterNames.size) % filterNames.size
+                }
+                addSlider("Strength", { filterStrength }, { filterStrength = it }, { "$filterStrength%" })
+            }
+        }
+    }
+
+    private fun findTexture(g: ViewGroup): TextureView? {
+        for (i in 0 until g.childCount) {
+            val c = g.getChildAt(i)
+            if (c is TextureView) return c
+            if (c is ViewGroup) {
+                val f = findTexture(c)
+                if (f != null) return f
+            }
+        }
+        return null
+    }
+
+    private fun applyPreviewFilter() {
+        val tv = findTexture(previewView) ?: return
+        val g = filterState()
+        if (g == null) {
+            tv.setLayerType(View.LAYER_TYPE_NONE, null)
+        } else {
+            val p = Paint()
+            p.colorFilter = GradeEngine.filter(g)
+            tv.setLayerType(View.LAYER_TYPE_HARDWARE, p)
         }
     }
 
@@ -476,10 +627,16 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
                     Math.round(evValue() / evStep)
                 )
             }
+            if (lapseLock) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+            }
             text = "Auto exposure, " + String.format("EV %+.1f", evValue())
         }
         if (wbIdx() != 0) {
             b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, wbModes[wbIdx()])
+        }
+        if (lapseLock) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
         if (afOn) {
             b.setCaptureRequestOption(
@@ -523,6 +680,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
                 )
                 imageCapture = capture
                 applyLive()
+                previewView.post { applyPreviewFilter() }
             } catch (e: Exception) {
                 info.text = "Camera error: ${e.message}"
             }
@@ -607,7 +765,45 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         })
     }
 
-    private fun save(bytes: ByteArray, rot: Int, tag: String): Boolean {
+    private fun gradeBytes(jpeg: ByteArray, rot: Int): Pair<ByteArray, Int> {
+        val g = filterState() ?: return Pair(jpeg, rot)
+        return try {
+            val bo = BitmapFactory.Options()
+            bo.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bo)
+            var s = 1
+            while ((bo.outWidth / s) * (bo.outHeight / s) > 12_600_000) s *= 2
+            val o = BitmapFactory.Options()
+            o.inSampleSize = s
+            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, o)
+                ?: return Pair(jpeg, rot)
+            val sideways = rot % 180 != 0
+            val w = if (sideways) bmp.height else bmp.width
+            val h = if (sideways) bmp.width else bmp.height
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val m = Matrix()
+            m.postRotate(rot.toFloat())
+            when (rot) {
+                90 -> m.postTranslate(bmp.height.toFloat(), 0f)
+                180 -> m.postTranslate(bmp.width.toFloat(), bmp.height.toFloat())
+                270 -> m.postTranslate(0f, bmp.width.toFloat())
+            }
+            val p = Paint(Paint.FILTER_BITMAP_FLAG)
+            p.colorFilter = GradeEngine.filter(g)
+            val c = Canvas(out)
+            c.drawBitmap(bmp, m, p)
+            bmp.recycle()
+            GradeEngine.drawVignette(c, w.toFloat(), h.toFloat(), g.vignette)
+            val bos = ByteArrayOutputStream()
+            out.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+            out.recycle()
+            Pair(bos.toByteArray(), 0)
+        } catch (t: Throwable) {
+            Pair(jpeg, rot)
+        }
+    }
+
+    private fun save(bytes: ByteArray, rot: Int, tag: String): Uri? {
         return try {
             val v = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_$tag")
@@ -615,7 +811,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/NightDayCamera")
             }
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
-                ?: return false
+                ?: return null
             contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
             try {
                 contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
@@ -632,9 +828,20 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             } catch (t: Throwable) {
                 // orientation fix is best effort
             }
-            true
+            uri
         } catch (t: Throwable) {
-            false
+            null
+        }
+    }
+
+    private fun showThumb(uri: Uri?, mime: String) {
+        if (uri == null) return
+        lastUri = uri
+        lastMime = mime
+        try {
+            thumb.setImageBitmap(contentResolver.loadThumbnail(uri, Size(200, 200), null))
+        } catch (t: Throwable) {
+            // preview is optional
         }
     }
 
@@ -648,6 +855,9 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         }
         running = true
         cancel = false
+        selected = ""
+        buildPanel()
+        refreshChips()
         val t = timerVals[timerIdx]
         if (t > 0) countdown(t, t) else start()
     }
@@ -680,10 +890,12 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private fun shootPhoto() {
         info.text = "Capturing..."
         grab({ d, rot ->
-            val ok = save(d, rot, "X")
+            val g = gradeBytes(d, rot)
+            val uri = save(g.first, g.second, "X")
             runOnUiThread {
                 running = false
-                info.text = if (ok) "Saved" else "Save failed"
+                showThumb(uri, "image/jpeg")
+                info.text = if (uri != null) "Saved" else "Save failed"
             }
         }, { msg ->
             running = false
@@ -692,7 +904,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun shootNight() {
-        val total = framesVals[framesIdx]
+        val total = framesN
         val stack = NightStack()
         var done = 0
         info.text = "Night 0/$total: keep the phone still"
@@ -706,10 +918,15 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
                 } catch (t: Throwable) {
                     null
                 }
-                val ok = bytes != null && save(bytes, 0, "N")
+                var uri: Uri? = null
+                if (bytes != null) {
+                    val g = gradeBytes(bytes, 0)
+                    uri = save(g.first, g.second, "N")
+                }
                 runOnUiThread {
                     running = false
-                    info.text = if (ok) "Saved. Check gallery" else "Night photo failed"
+                    showThumb(uri, "image/jpeg")
+                    info.text = if (uri != null) "Saved. Check gallery" else "Night photo failed"
                 }
             }
         }
@@ -748,82 +965,142 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
 
     private fun shootLapse() {
         val intervalMs = speeds[speedIdx] * 1000L / 30L
+        val maxMs = lapseMins[lapseMinIdx] * 60_000L
         val dir = File(cacheDir, "tl")
         dir.mkdirs()
         dir.listFiles()?.forEach { it.delete() }
         lapseCount = 0
         lapseDir = dir
-        wantFrame = true
+        lapseLock = true
+        applyLive()
         val t0 = System.currentTimeMillis()
-        var lastAt = t0
+        var k = 0
+        var active = true
 
-        fun loop() {
+        fun stop() {
+            active = false
+            wantFrame = false
+            lapseDir = null
+            lapseLock = false
+            applyLive()
+            makeVideo(dir, lapseCount)
+        }
+
+        fun ui() {
+            if (!active) return
             val now = System.currentTimeMillis()
-            if (cancel || lapseCount >= 900) {
-                wantFrame = false
-                lapseDir = null
-                makeVideo(dir, lapseCount)
-                return
-            }
-            if (now - lastAt >= intervalMs) {
-                lastAt = now
-                wantFrame = true
-            }
             val el = (now - t0) / 1000
             info.text = String.format("Time-lapse %d:%02d (%d frames)", el / 60, el % 60, lapseCount)
             ring.setP(((now - t0) % 60000L) / 60000f, true)
-            handler.postDelayed({ loop() }, 200)
+            handler.postDelayed({ ui() }, 400)
         }
-        loop()
+
+        fun tick() {
+            if (!active) return
+            val now = System.currentTimeMillis()
+            if (cancel || now - t0 >= maxMs || lapseCount >= 1800) {
+                stop()
+                return
+            }
+            wantFrame = true
+            k++
+            val wait = (t0 + k * intervalMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            handler.postDelayed({ tick() }, wait)
+        }
+        ui()
+        tick()
     }
 
     private fun makeVideo(dir: File, count: Int) {
         info.text = "Making video..."
         ring.setP(0f, false)
         val rot = lapseRot
+        val g = filterState()
         io.execute {
-            val ok = try {
-                encodeLapse(dir, count, rot)
+            val uri = try {
+                encodeLapse(dir, count, rot, g)
             } catch (t: Throwable) {
-                false
+                null
             }
             dir.listFiles()?.forEach { it.delete() }
             runOnUiThread {
                 running = false
-                info.text = if (ok) "Time-lapse video saved (Movies)" else "Video failed"
+                showThumb(uri, "video/mp4")
+                info.text = if (uri != null) "Time-lapse video saved" else "Video failed"
             }
         }
     }
 
-    private fun encodeLapse(dir: File, count: Int, rot: Int): Boolean {
-        if (count < 2) return false
-        val first = BitmapFactory.decodeFile(File(dir, "f0.jpg").path) ?: return false
-        var w = if (rot % 180 != 0) first.height else first.width
-        var h = if (rot % 180 != 0) first.width else first.height
-        first.recycle()
-        w = w and 1.inv()
-        h = h and 1.inv()
+    private fun fillImage(img: Image, argb: IntArray, w: Int, h: Int) {
+        val pl = img.planes
+        val yb = pl[0].buffer
+        val yr = pl[0].rowStride
+        val yp = pl[0].pixelStride
+        val ub = pl[1].buffer
+        val ur = pl[1].rowStride
+        val up = pl[1].pixelStride
+        val vb = pl[2].buffer
+        val vr = pl[2].rowStride
+        val vp = pl[2].pixelStride
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = argb[y * w + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
+                yb.put(y * yr + x * yp, yy.coerceIn(0, 255).toByte())
+                if ((y and 1) == 0 && (x and 1) == 0) {
+                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                    ub.put((y / 2) * ur + (x / 2) * up, u.coerceIn(0, 255).toByte())
+                    vb.put((y / 2) * vr + (x / 2) * vp, v.coerceIn(0, 255).toByte())
+                }
+            }
+        }
+    }
+
+    private fun encodeLapse(dir: File, count: Int, rot: Int, grade: GradeState?): Uri? {
+        if (count < 2) return null
+        val bo = BitmapFactory.Options()
+        bo.inJustDecodeBounds = true
+        BitmapFactory.decodeFile(File(dir, "f0.jpg").path, bo)
+        val sw = bo.outWidth
+        val sh = bo.outHeight
+        if (sw <= 0 || sh <= 0) return null
+        val sideways = rot % 180 != 0
+        val w0 = if (sideways) sh else sw
+        val h0 = if (sideways) sw else sh
+        val w = w0 and 1.inv()
+        val h = h0 and 1.inv()
         val m = Matrix()
         m.postRotate(rot.toFloat())
+        when (rot) {
+            90 -> m.postTranslate(sh.toFloat(), 0f)
+            180 -> m.postTranslate(sw.toFloat(), sh.toFloat())
+            270 -> m.postTranslate(0f, sw.toFloat())
+        }
+        m.postScale(w.toFloat() / w0, h.toFloat() / h0)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        if (grade != null) paint.colorFilter = GradeEngine.filter(grade)
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_TL.mp4")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/NightDayCamera")
         }
-        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-        val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return false
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return null
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
         format.setInteger(
-            MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         )
         format.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = codec.createInputSurface()
         codec.start()
         val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var track = -1
@@ -856,32 +1133,41 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             }
         }
 
-        val dst = Rect(0, 0, w, h)
+        val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(work)
+        val px = IntArray(w * h)
+        var pts = 0L
         for (i in 0 until count) {
             val bmp = BitmapFactory.decodeFile(File(dir, "f$i.jpg").path) ?: continue
-            val up = if (rot != 0) Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true) else bmp
-            val canvas = try {
-                surface.lockHardwareCanvas()
-            } catch (t: Throwable) {
-                surface.lockCanvas(null)
-            }
-            canvas.drawBitmap(up, null, dst, null)
-            surface.unlockCanvasAndPost(canvas)
-            if (up !== bmp) up.recycle()
+            canvas.drawBitmap(bmp, m, paint)
             bmp.recycle()
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            var inIdx = -1
+            while (inIdx < 0) {
+                inIdx = codec.dequeueInputBuffer(10_000L)
+                drain(false)
+            }
+            val img = codec.getInputImage(inIdx)
+            if (img != null) fillImage(img, px, w, h)
+            codec.queueInputBuffer(inIdx, 0, w * h * 3 / 2, pts, 0)
+            pts += 1_000_000L / 30L
             drain(false)
             if (i % 10 == 0) runOnUiThread { info.text = "Making video $i/$count" }
-            Thread.sleep(34)
         }
-        codec.signalEndOfInputStream()
+        var eos = -1
+        while (eos < 0) {
+            eos = codec.dequeueInputBuffer(10_000L)
+            drain(false)
+        }
+        codec.queueInputBuffer(eos, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
         drain(true)
         codec.stop()
         codec.release()
-        surface.release()
         if (started) muxer.stop()
         muxer.release()
+        work.recycle()
         pfd.close()
-        return started
+        return if (started) uri else null
     }
 }
 
