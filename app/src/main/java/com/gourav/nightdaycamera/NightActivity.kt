@@ -24,11 +24,6 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ExifInterface
-import android.media.Image
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -67,8 +62,6 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
-import kotlin.math.exp
-import kotlin.math.max
 import kotlin.math.pow
 
 class RingView(context: Context) : View(context) {
@@ -130,7 +123,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
         CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
     )
-    private val modeNames = arrayOf("Photo", "Night stack", "Time-lapse")
+    private val modeKeys = arrayOf("photo", "stars", "trails", "lapse")
     private val timerVals = intArrayOf(0, 3, 5, 10)
     private val speeds = intArrayOf(15, 30, 60, 120, 240, 480, 960)
     private val lapseMins = intArrayOf(1, 2, 5, 10, 30)
@@ -145,7 +138,11 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private var selected = ""
     private var modeIdx = 0
     private var timerIdx = 0
-    private var framesN = 40
+    private var starFrames = 60
+    private var alignOn = true
+    private var boost = 50
+    private var trailN = 150
+    private var trailVideo = true
     private var speedIdx = 1
     private var lapseMinIdx = 1
     private var filterIdx = 0
@@ -160,6 +157,9 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     @Volatile private var lapseCount = 0
     @Volatile private var lapseRot = 0
     @Volatile private var lapseDir: File? = null
+    @Volatile private var trailStack: TrailStack? = null
+    @Volatile private var trailWriter: VideoWriter? = null
+    @Volatile private var trailFrames = 0
 
     private val io = Executors.newSingleThreadExecutor()
     private val analysisExec = Executors.newSingleThreadExecutor()
@@ -225,7 +225,9 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
 
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
-        for (key in listOf("day", "mode", "iso", "sh", "ev", "wb", "focus", "timer", "grid", "filter")) {
+        for (key in listOf(
+            "day", "photo", "stars", "trails", "lapse", "video", "pro", "timer", "grid", "filter"
+        )) {
             val c = chip("")
             chips[key] = c
             c.setOnClickListener { onChip(key) }
@@ -380,26 +382,44 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             finish()
             return
         }
+        if (key == "video") {
+            try {
+                startActivity(Intent(this, Class.forName("com.gourav.nightdaycamera.VideoActivity")))
+            } catch (t: Throwable) {
+                info.text = "Video screen not installed yet"
+            }
+            return
+        }
         if (running) return
-        selected = if (selected == key) "" else key
+        val mi = modeKeys.indexOf(key)
+        if (mi >= 0 && mi != modeIdx) {
+            modeIdx = mi
+            afOn = mi == 0 || mi == 3
+            focP = 0
+            selected = key
+            applyLive()
+        } else {
+            selected = if (selected == key) "" else key
+        }
         buildPanel()
         refreshChips()
     }
 
     private fun refreshChips() {
-        val iso = isoValue()
-        val sh = shValue()
         chips["day"]?.text = "DAY"
-        chips["mode"]?.text = "Mode: " + modeNames[modeIdx]
-        chips["iso"]?.text = "ISO: " + (if (iso == 0) "Auto" else iso.toString())
-        chips["sh"]?.text = "Shutter: " + (if (sh == 0L) "Auto" else shText(sh))
-        chips["ev"]?.text = String.format("EV: %+.1f", evValue())
-        chips["wb"]?.text = "WB: " + wbNames[wbIdx()]
-        chips["focus"]?.text = "Focus: " + focusText()
+        chips["photo"]?.text = "Photo"
+        chips["stars"]?.text = "Stars"
+        chips["trails"]?.text = "Trails"
+        chips["lapse"]?.text = "Time-lapse"
+        chips["video"]?.text = "VIDEO"
+        chips["pro"]?.text = "Pro"
         chips["timer"]?.text = "Timer: " + (if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]}s")
         chips["grid"]?.text = "Grid: " + (if (gridOn) "On" else "Off")
         chips["filter"]?.text = "Filter: " + filterNames[filterIdx]
-        for ((k, c) in chips) c.setTextColor(if (k == selected) Color.YELLOW else Color.WHITE)
+        for ((k, c) in chips) {
+            val active = k == selected || k == modeKeys[modeIdx]
+            c.setTextColor(if (active) Color.YELLOW else Color.WHITE)
+        }
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
         applyPreviewFilter()
     }
@@ -496,52 +516,81 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         )
     }
 
+    private fun timerStepper() = addStepper(
+        "Timer", { if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]} s" }, false
+    ) { d -> timerIdx = (timerIdx + d + timerVals.size) % timerVals.size }
+
     private fun buildPanel() {
         panel.removeAllViews()
         panelScroll.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
         when (selected) {
-            "mode" -> {
-                addStepper("Mode", { modeNames[modeIdx] }, true) { d ->
-                    modeIdx = (modeIdx + d + 3) % 3
-                    afOn = modeIdx != 1
-                    if (modeIdx == 1) focP = 0
-                }
-                when (modeIdx) {
-                    0 -> addStepper(
-                        "Timer", { if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]} s" }, false
-                    ) { d -> timerIdx = (timerIdx + d + timerVals.size) % timerVals.size }
-                    1 -> {
-                        addStepper("Frames", { framesN.toString() }, true) { d ->
-                            framesN = (framesN + d * 10).coerceIn(10, 100)
-                        }
-                        shSlider("Shutter per frame")
-                        isoSlider()
-                        focusControls()
-                        val per = if (shValue() != 0L) shValue() else expMax
-                        addText(String.format("Total about %.0f s", framesN * per / 1e9), true)
-                    }
-                    else -> {
-                        addStepper("Speed", { speeds[speedIdx].toString() + "x" }, true) { d ->
-                            speedIdx = (speedIdx + d + speeds.size) % speeds.size
-                        }
-                        addStepper("Record up to", { lapseMins[lapseMinIdx].toString() + " min" }, true) { d ->
-                            lapseMinIdx = (lapseMinIdx + d + lapseMins.size) % lapseMins.size
-                        }
-                        val sec = lapseMins[lapseMinIdx] * 60f
-                        addText(String.format("Video about %.0f s at 30 fps", sec / speeds[speedIdx]), true)
-                        addText("Exposure and white balance stay locked while recording")
-                        focusControls()
-                    }
-                }
+            "photo" -> {
+                addText("Photo", true)
+                timerStepper()
+                addText("Open Pro for ISO, shutter, EV, WB and focus")
             }
-            "iso" -> isoSlider()
-            "sh" -> shSlider("Shutter")
-            "ev" -> addSlider("EV", { evP }, { evP = it }, { String.format("%+.1f", evValue()) })
-            "wb" -> addSlider("White balance", { wbP }, { wbP = it }, { wbNames[wbIdx()] })
-            "focus" -> focusControls()
-            "timer" -> addStepper(
-                "Timer", { if (timerVals[timerIdx] == 0) "Off" else "${timerVals[timerIdx]} s" }, false
-            ) { d -> timerIdx = (timerIdx + d + timerVals.size) % timerVals.size }
+            "stars" -> {
+                addText("Stars (stacked photo)", true)
+                addStepper("Frames", { starFrames.toString() }, true) { d ->
+                    starFrames = (starFrames + d * 20).coerceIn(20, 200)
+                }
+                val per = if (shValue() != 0L) shValue() else expMax
+                addText(String.format("Each frame %s, total about %.0f s", shText(per), starFrames * (per / 1e9 + 0.3)))
+                addToggle("Align stars", { alignOn }, { alignOn = it })
+                addSlider("Star boost", { boost }, { boost = it }, { "$boost%" })
+                addText("Use a tripod, dark sky. Focus is set to infinity.")
+            }
+            "trails" -> {
+                addText("Star trails", true)
+                addStepper("Frames", { trailN.toString() }, true) { d ->
+                    trailN = (trailN + d * 30).coerceIn(60, 300)
+                }
+                val per = if (shValue() != 0L) shValue() else expMax
+                addText(String.format("Capture about %.0f s", trailN * per / 1e9))
+                addText(String.format("Video about %.0f s", trailN / 30f))
+                addToggle("Make video", { trailVideo }, { trailVideo = it })
+                addText("Tripod needed. Gives a trail photo and a growing-trails video.")
+            }
+            "lapse" -> {
+                addText("Time-lapse video", true)
+                addStepper("Speed", { speeds[speedIdx].toString() + "x" }, true) { d ->
+                    speedIdx = (speedIdx + d + speeds.size) % speeds.size
+                }
+                addStepper("Record up to", { lapseMins[lapseMinIdx].toString() + " min" }, true) { d ->
+                    lapseMinIdx = (lapseMinIdx + d + lapseMins.size) % lapseMins.size
+                }
+                val sec = lapseMins[lapseMinIdx] * 60f
+                addText(String.format("Video about %.0f s at 30 fps", sec / speeds[speedIdx]))
+                addText("Exposure and white balance stay locked while recording")
+                focusControls()
+            }
+            "pro" -> {
+                addText("Pro controls", true)
+                isoSlider()
+                shSlider("Shutter")
+                addSlider("EV", { evP }, { evP = it }, { String.format("%+.1f", evValue()) })
+                addSlider("White balance", { wbP }, { wbP = it }, { wbNames[wbIdx()] })
+                focusControls()
+                val reset = chip("Reset Pro")
+                reset.setOnClickListener {
+                    isoP = 0
+                    shP = 0
+                    evP = 50
+                    wbP = 0
+                    afOn = true
+                    focP = 0
+                    refreshChips()
+                    applyLive()
+                    buildPanel()
+                }
+                panel.addView(
+                    reset,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                )
+            }
+            "timer" -> timerStepper()
             "grid" -> addToggle("Grid", { gridOn }, { gridOn = it })
             "filter" -> {
                 addStepper("Filter", { filterNames[filterIdx] }, false) { d ->
@@ -606,7 +655,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
 
     private fun applyLive() {
         val cam = camera ?: return
-        val night = modeIdx == 1
+        val night = modeIdx == 1 || modeIdx == 2
         val iso = isoValue()
         val ns = shValue()
         val manual = manualOk && (iso != 0 || ns != 0L || night)
@@ -687,8 +736,64 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun yuvToArgb(image: ImageProxy): IntArray {
+        val w = image.width
+        val h = image.height
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        val yb = yP.buffer
+        val ub = uP.buffer
+        val vb = vP.buffer
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            val yr = y * yP.rowStride
+            val ur = (y shr 1) * uP.rowStride
+            val vr = (y shr 1) * vP.rowStride
+            for (x in 0 until w) {
+                val yy = yb.get(yr + x * yP.pixelStride).toInt() and 0xFF
+                val u = (ub.get(ur + (x shr 1) * uP.pixelStride).toInt() and 0xFF) - 128
+                val v = (vb.get(vr + (x shr 1) * vP.pixelStride).toInt() and 0xFF) - 128
+                val r = (yy + 1.402f * v).toInt().coerceIn(0, 255)
+                val g = (yy - 0.344f * u - 0.714f * v).toInt().coerceIn(0, 255)
+                val b = (yy + 1.772f * u).toInt().coerceIn(0, 255)
+                out[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return out
+    }
+
     private fun onFrame(image: ImageProxy) {
         try {
+            val ts = trailStack
+            if (ts != null) {
+                val argb = yuvToArgb(image)
+                ts.add(argb, image.width, image.height, image.imageInfo.rotationDegrees)
+                if (trailVideo) {
+                    val bmp = ts.frameBitmap()
+                    val land = bmp.width >= bmp.height
+                    val tw = if (land) 1440 else 1080
+                    val th = if (land) 1080 else 1440
+                    val sc = Bitmap.createScaledBitmap(bmp, tw, th, true)
+                    var wr = trailWriter
+                    if (wr == null) {
+                        val nw = VideoWriter(contentResolver, tw, th)
+                        if (nw.open("ST")) {
+                            trailWriter = nw
+                            wr = nw
+                        }
+                    }
+                    if (wr != null) {
+                        val px = IntArray(tw * th)
+                        sc.getPixels(px, 0, tw, 0, 0, tw, th)
+                        wr.add(px)
+                    }
+                    if (sc !== bmp) sc.recycle()
+                    bmp.recycle()
+                }
+                trailFrames++
+                return
+            }
             val dir = lapseDir
             if (wantFrame && dir != null) {
                 wantFrame = false
@@ -882,7 +987,8 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
     private fun start() {
         when (modeIdx) {
             0 -> shootPhoto()
-            1 -> shootNight()
+            1 -> shootStars()
+            2 -> shootTrails()
             else -> shootLapse()
         }
     }
@@ -903,30 +1009,32 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         })
     }
 
-    private fun shootNight() {
-        val total = framesN
-        val stack = NightStack()
+    private fun shootStars() {
+        val total = starFrames
+        val stack = StarStack()
+        val align = alignOn
+        val bst = boost
         var done = 0
-        info.text = "Night 0/$total: keep the phone still"
+        info.text = "Stars 0/$total: keep the phone still"
 
-        fun finishNight() {
+        fun finishStars() {
             info.text = "Stacking..."
             ring.setP(0f, false)
             io.execute {
                 val bytes = try {
-                    stack.finish()
+                    stack.finish(bst)
                 } catch (t: Throwable) {
                     null
                 }
                 var uri: Uri? = null
                 if (bytes != null) {
                     val g = gradeBytes(bytes, 0)
-                    uri = save(g.first, g.second, "N")
+                    uri = save(g.first, g.second, "S")
                 }
                 runOnUiThread {
                     running = false
                     showThumb(uri, "image/jpeg")
-                    info.text = if (uri != null) "Saved. Check gallery" else "Night photo failed"
+                    info.text = if (uri != null) "Saved. Check gallery" else "Stars photo failed"
                 }
             }
         }
@@ -934,7 +1042,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         fun next() {
             if (done >= total || cancel) {
                 if (stack.count > 0) {
-                    finishNight()
+                    finishStars()
                 } else {
                     running = false
                     ring.setP(0f, false)
@@ -944,13 +1052,13 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             }
             grab({ d, rot ->
                 try {
-                    stack.add(d, rot)
+                    stack.add(d, rot, align)
                 } catch (t: Throwable) {
                     // frame skipped
                 }
                 done++
                 runOnUiThread {
-                    info.text = "Night $done/$total"
+                    info.text = "Stars $done/$total"
                     ring.setP(done.toFloat() / total, true)
                     next()
                 }
@@ -961,6 +1069,52 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             })
         }
         next()
+    }
+
+    private fun shootTrails() {
+        val target = trailN
+        val ts = TrailStack()
+        trailWriter = null
+        trailFrames = 0
+        trailStack = ts
+        info.text = "Trails 0/$target"
+
+        fun finishTrails() {
+            trailStack = null
+            ring.setP(0f, false)
+            info.text = "Making trail photo and video..."
+            analysisExec.execute {
+                val writer = trailWriter
+                trailWriter = null
+                val vUri = try {
+                    writer?.finish()
+                } catch (t: Throwable) {
+                    null
+                }
+                var pUri: Uri? = null
+                if (ts.count > 0) {
+                    val g = gradeBytes(ts.photoBytes(), 0)
+                    pUri = save(g.first, g.second, "TR")
+                }
+                runOnUiThread {
+                    running = false
+                    if (vUri != null) showThumb(vUri, "video/mp4") else showThumb(pUri, "image/jpeg")
+                    info.text = if (pUri != null) "Trails saved (photo + video)" else "Trails failed"
+                }
+            }
+        }
+
+        fun ui() {
+            val n = trailFrames
+            info.text = "Trails $n/$target"
+            ring.setP(n.toFloat() / target, true)
+            if (cancel || n >= target) {
+                finishTrails()
+            } else {
+                handler.postDelayed({ ui() }, 300)
+            }
+        }
+        ui()
     }
 
     private fun shootLapse() {
@@ -983,7 +1137,7 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
             lapseDir = null
             lapseLock = false
             applyLive()
-            makeVideo(dir, lapseCount)
+            makeLapseVideo(dir, lapseCount)
         }
 
         fun ui() {
@@ -1011,51 +1165,23 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         tick()
     }
 
-    private fun makeVideo(dir: File, count: Int) {
+    private fun makeLapseVideo(dir: File, count: Int) {
         info.text = "Making video..."
         ring.setP(0f, false)
         val rot = lapseRot
         val g = filterState()
         io.execute {
-            val uri = try {
-                encodeLapse(dir, count, rot, g)
+            var uri: Uri? = null
+            try {
+                uri = encodeLapse(dir, count, rot, g)
             } catch (t: Throwable) {
-                null
+                uri = null
             }
             dir.listFiles()?.forEach { it.delete() }
             runOnUiThread {
                 running = false
                 showThumb(uri, "video/mp4")
                 info.text = if (uri != null) "Time-lapse video saved" else "Video failed"
-            }
-        }
-    }
-
-    private fun fillImage(img: Image, argb: IntArray, w: Int, h: Int) {
-        val pl = img.planes
-        val yb = pl[0].buffer
-        val yr = pl[0].rowStride
-        val yp = pl[0].pixelStride
-        val ub = pl[1].buffer
-        val ur = pl[1].rowStride
-        val up = pl[1].pixelStride
-        val vb = pl[2].buffer
-        val vr = pl[2].rowStride
-        val vp = pl[2].pixelStride
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val c = argb[y * w + x]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yb.put(y * yr + x * yp, yy.coerceIn(0, 255).toByte())
-                if ((y and 1) == 0 && (x and 1) == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    ub.put((y / 2) * ur + (x / 2) * up, u.coerceIn(0, 255).toByte())
-                    vb.put((y / 2) * vr + (x / 2) * vp, v.coerceIn(0, 255).toByte())
-                }
             }
         }
     }
@@ -1083,193 +1209,20 @@ class NightActivity : AppCompatActivity(), SensorEventListener {
         m.postScale(w.toFloat() / w0, h.toFloat() / h0)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         if (grade != null) paint.colorFilter = GradeEngine.filter(grade)
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "NDC_${System.currentTimeMillis()}_TL.mp4")
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/NightDayCamera")
-        }
-        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return null
-
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-        format.setInteger(
-            MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-        )
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-        val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var track = -1
-        var started = false
-        val bi = MediaCodec.BufferInfo()
-
-        fun drain(end: Boolean) {
-            var guard = 0
-            while (true) {
-                val idx = codec.dequeueOutputBuffer(bi, if (end) 10_000L else 0L)
-                if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!end) return
-                    guard++
-                    if (guard > 300) return
-                } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    track = muxer.addTrack(codec.outputFormat)
-                    muxer.start()
-                    started = true
-                } else if (idx >= 0) {
-                    val buf = codec.getOutputBuffer(idx)
-                    if ((bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) bi.size = 0
-                    if (bi.size > 0 && started && buf != null) {
-                        buf.position(bi.offset)
-                        buf.limit(bi.offset + bi.size)
-                        muxer.writeSampleData(track, buf, bi)
-                    }
-                    codec.releaseOutputBuffer(idx, false)
-                    if ((bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
-                }
-            }
-        }
-
+        val writer = VideoWriter(contentResolver, w, h)
+        if (!writer.open("TL")) return null
         val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(work)
         val px = IntArray(w * h)
-        var pts = 0L
         for (i in 0 until count) {
             val bmp = BitmapFactory.decodeFile(File(dir, "f$i.jpg").path) ?: continue
             canvas.drawBitmap(bmp, m, paint)
             bmp.recycle()
             work.getPixels(px, 0, w, 0, 0, w, h)
-            var inIdx = -1
-            while (inIdx < 0) {
-                inIdx = codec.dequeueInputBuffer(10_000L)
-                drain(false)
-            }
-            val img = codec.getInputImage(inIdx)
-            if (img != null) fillImage(img, px, w, h)
-            codec.queueInputBuffer(inIdx, 0, w * h * 3 / 2, pts, 0)
-            pts += 1_000_000L / 30L
-            drain(false)
+            writer.add(px)
             if (i % 10 == 0) runOnUiThread { info.text = "Making video $i/$count" }
         }
-        var eos = -1
-        while (eos < 0) {
-            eos = codec.dequeueInputBuffer(10_000L)
-            drain(false)
-        }
-        codec.queueInputBuffer(eos, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-        drain(true)
-        codec.stop()
-        codec.release()
-        if (started) muxer.stop()
-        muxer.release()
         work.recycle()
-        pfd.close()
-        return if (started) uri else null
-    }
-}
-
-class NightStack {
-    private var sum: FloatArray? = null
-    private var w = 0
-    private var h = 0
-    private var rotation = 0
-    var count = 0
-        private set
-
-    fun add(jpeg: ByteArray, rot: Int) {
-        val opts = BitmapFactory.Options()
-        opts.inSampleSize = 2
-        val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return
-        val bw = bmp.width
-        val bh = bmp.height
-        var s = sum
-        if (s == null) {
-            s = FloatArray(bw * bh * 3)
-            sum = s
-            w = bw
-            h = bh
-            rotation = rot
-        }
-        if (bw != w || bh != h) {
-            bmp.recycle()
-            return
-        }
-        val px = IntArray(bw * bh)
-        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
-        bmp.recycle()
-        for (i in px.indices) {
-            val c = px[i]
-            val j = i * 3
-            s[j] += ((c shr 16) and 0xFF).toFloat()
-            s[j + 1] += ((c shr 8) and 0xFF).toFloat()
-            s[j + 2] += (c and 0xFF).toFloat()
-        }
-        count++
-    }
-
-    fun finish(): ByteArray? {
-        val s = sum ?: return null
-        if (count == 0) return null
-        val n = w * h
-        val inv = 1f / count
-        val hist = Array(3) { IntArray(256) }
-        for (i in 0 until n) {
-            val j = i * 3
-            for (c in 0..2) hist[c][(s[j + c] * inv).toInt().coerceIn(0, 255)]++
-        }
-        val black = IntArray(3)
-        val lo = (n * 0.01f).toInt()
-        for (c in 0..2) {
-            var acc = 0
-            for (v in 0..255) {
-                acc += hist[c][v]
-                if (acc >= lo) {
-                    black[c] = v
-                    break
-                }
-            }
-        }
-        val lh = IntArray(256)
-        for (i in 0 until n) {
-            val j = i * 3
-            val r = (s[j] * inv - black[0]).coerceAtLeast(0f)
-            val g = (s[j + 1] * inv - black[1]).coerceAtLeast(0f)
-            val b = (s[j + 2] * inv - black[2]).coerceAtLeast(0f)
-            lh[(0.299f * r + 0.587f * g + 0.114f * b).toInt().coerceIn(0, 255)]++
-        }
-        var acc = 0
-        var med = 1
-        for (v in 0..255) {
-            acc += lh[v]
-            if (acc >= n / 2) {
-                med = max(1, v)
-                break
-            }
-        }
-        val gain = (70f / med).coerceIn(1f, 16f)
-        val lut = IntArray(2048) { (255f * (1f - exp(-1.6f * it / 256f))).toInt().coerceIn(0, 255) }
-        val out = IntArray(n)
-        for (i in 0 until n) {
-            val j = i * 3
-            val r = lut[(((s[j] * inv - black[0]).coerceAtLeast(0f) * gain / 255f) * 256f).toInt().coerceIn(0, 2047)]
-            val g = lut[(((s[j + 1] * inv - black[1]).coerceAtLeast(0f) * gain / 255f) * 256f).toInt().coerceIn(0, 2047)]
-            val b = lut[(((s[j + 2] * inv - black[2]).coerceAtLeast(0f) * gain / 255f) * 256f).toInt().coerceIn(0, 2047)]
-            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        sum = null
-        var bmp = Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
-        if (rotation != 0) {
-            val m = Matrix()
-            m.postRotate(rotation.toFloat())
-            bmp = Bitmap.createBitmap(bmp, 0, 0, w, h, m, true)
-            val cropTop = (bmp.height * 0.126f).toInt()
-            bmp = Bitmap.createBitmap(bmp, 0, cropTop, bmp.width, bmp.height - cropTop)
-        }
-        val bos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 100, bos)
-        return bos.toByteArray()
+        return writer.finish()
     }
 }
